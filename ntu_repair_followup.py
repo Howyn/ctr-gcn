@@ -30,9 +30,8 @@ def run_dir(seed):
     return OUT if seed == SEED else OUT.with_name(f"reliable_repair_screen_s{seed}")
 
 
-def validation_diagnostics(out, seed, variants, conditions, filename):
+def load_validation(out, seed):
     from feeders.feeder_ntu import Feeder
-    from tools.evaluate_occlusion import make_joint_masks
 
     split = json.loads(required_file(out / "split.json").read_text(encoding="utf-8"))
     identity = split["identity"]
@@ -63,7 +62,14 @@ def validation_diagnostics(out, seed, variants, conditions, filename):
     dataset = Feeder(**feeder_args)
     if not np.array_equal(np.asarray(dataset.label), labels):
         raise ValueError("Feeder training samples are out of order.")
-    masks = make_joint_masks(len(labels), rate=0.2, seed=args.mask_seed).astype(np.int64)
+    return identity, args, config, dataset, validation, device
+
+
+def validation_diagnostics(out, seed, variants, conditions, filename):
+    from tools.evaluate_occlusion import make_joint_masks
+
+    identity, args, config, dataset, validation, device = load_validation(out, seed)
+    masks = make_joint_masks(len(dataset), rate=0.2, seed=args.mask_seed).astype(np.int64)
     rows = []
     for variant, controls in variants:
         base, refiner, neighbors = screen.make_model(config, variant, device)
