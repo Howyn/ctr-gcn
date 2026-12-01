@@ -10,11 +10,13 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
+import yaml
 
 from feeders.feeder_ntu import Feeder
 from feeders.frame_occlusion import effective_lengths, make_windows, mask_and_resize
 from model.mamba_frame_state import ScanInputs, isolate_gap, scan, token_mask
 from model.st_gcn_joint import Model
+from tools import run_frame_occlusion
 from tools.run_frame_occlusion import summarize
 
 
@@ -77,6 +79,33 @@ class FrameProtocolTests(unittest.TestCase):
         per_seed, summary = summarize(rows, (0, 10))
         self.assertEqual([row['occluded_mean'] for row in per_seed], [75, 85])
         self.assertAlmostEqual(summary[0]['occluded_mean_std'], np.sqrt(50))
+
+
+class HistoricalRunTests(unittest.TestCase):
+    def test_historical_configs_require_epoch_65_and_the_matched_training_recipe(self):
+        repository = Path(__file__).resolve().parents[1]
+        for model, preset in (('ctr', 'fast128'), ('mamba', 'ctrgcn_mamba_fast128')):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                config_dir = repository / 'config/nturgbd-cross-subject'
+                config = yaml.safe_load((config_dir / f'{preset}.yaml').read_text(encoding='utf-8'))
+                config.update(seed=1, phase='train', optimizer='SGD', start_epoch=0, weights=None)
+                train_dir = root / config['work_dir']
+                train_dir.mkdir(parents=True)
+                saved_config = train_dir / 'config.yaml'
+                saved_config.write_text(yaml.safe_dump(config), encoding='utf-8')
+                (train_dir / 'best.pt').write_bytes(b'best')
+                args = SimpleNamespace(data=root / 'data/ntu/NTU60_CS.npz')
+                with patch.object(run_frame_occlusion, 'ROOT', root):
+                    with self.assertRaisesRegex(FileNotFoundError, 'epoch-65'):
+                        run_frame_occlusion.historical_run(args, model, 1)
+                    final = train_dir / 'runs-65-20345.pt'
+                    final.write_bytes(b'final')
+                    self.assertEqual(run_frame_occlusion.historical_run(args, model, 1)[1], final)
+                    config['train_feeder_args']['joint_mask_prob'] = 0.25
+                    saved_config.write_text(yaml.safe_dump(config), encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, 'joint_mask_prob'):
+                        run_frame_occlusion.historical_run(args, model, 1)
 
 
 class StateUpdateTests(unittest.TestCase):

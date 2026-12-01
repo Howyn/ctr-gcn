@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 CONFIG = ROOT / 'config/nturgbd-cross-subject/frame_occlusion_joint.yaml'
 MODEL_CLASSES = {'stgcn': 'model.st_gcn_joint.Model', 'ctr': 'model.ctrgcn.Model',
                  'mamba': 'model.ctrgcn_mamba.Model'}
+HISTORICAL_RUNS = {'ctr': 'ctrgcn_joint_fast128', 'mamba': 'ctrgcn_mamba_joint_fast128'}
 SEEDS = (1, 2, 3)
 FINAL_EPOCH = 65
 RULES = ('standard', 'freeze', 'duration')
@@ -48,6 +49,11 @@ def final_checkpoint(directory):
     return paths[0]
 
 
+def file_digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
 def train(args, model, seed):
     import yaml
 
@@ -75,8 +81,38 @@ def train(args, model, seed):
     completed.write_text(args.data_digest + '\n', encoding='ascii')
 
 
-def load_run(args, model, seed, device):
-    import torch
+def historical_run(args, model, seed):
+    import yaml
+
+    directory = ROOT / 'work_dir/ntu60/xsub' / HISTORICAL_RUNS[model]
+    checkpoint = final_checkpoint(directory)
+    with (directory / 'config.yaml').open(encoding='utf-8') as stream:
+        config = yaml.safe_load(stream)
+    with CONFIG.open(encoding='utf-8') as stream:
+        reference = yaml.safe_load(stream)
+    expected = {key: reference[key] for key in ('feeder', 'num_epoch', 'optimizer', 'base_lr',
+                'warm_up_epoch', 'step', 'lr_decay_rate', 'weight_decay', 'nesterov', 'batch_size',
+                'amp', 'fast')}
+    expected.update(model=MODEL_CLASSES[model], model_args=model_settings(reference['model_args'], model),
+                    seed=seed, phase='train')
+    differences = [key for key, value in expected.items() if config.get(key) != value]
+    differences.extend(key for key in ('weights', 'start_epoch', 'prior_best_weights', 'ignore_weights',
+                                       'respect_no_weight_decay') if config.get(key))
+
+    training = config['train_feeder_args']
+    if not training.get('data_path') or (ROOT / training['data_path']).resolve() != args.data:
+        differences.append('train_feeder_args.data_path')
+    differences.extend(f'train_feeder_args.{key}' for key, value in reference['train_feeder_args'].items()
+                       if key != 'data_path' and training.get(key, False) != value)
+    differences.extend(f'train_feeder_args.{key}' for key in ('random_choose', 'random_shift', 'random_move')
+                       if training.get(key))
+    if differences:
+        raise ValueError(f'Historical run differs from the fixed training recipe in {directory}: '
+                         + ', '.join(differences))
+    return config, checkpoint
+
+
+def study_run(args, model, seed):
     import yaml
 
     directory = run_directory(args, model, seed)
@@ -92,6 +128,14 @@ def load_run(args, model, seed, device):
             or Path(training['data_path']).resolve() != args.data or training['split'] != expected_split
             or training.get('joint_mask_prob', 0) or training.get('bone') or training.get('vel')):
         raise ValueError(f'Checkpoint is outside the fixed study configuration: {directory}')
+    return config, checkpoint
+
+
+def load_run(args, model, seed, device):
+    import torch
+
+    read_run = historical_run if args.stage == 'historical' else study_run
+    config, checkpoint = read_run(args, model, seed)
     module_name, class_name = config['model'].rsplit('.', 1)
     network = getattr(importlib.import_module(module_name), class_name)(**config['model_args'])
     network.load_state_dict(torch.load(checkpoint, map_location='cpu', weights_only=True), strict=True)
@@ -246,10 +290,11 @@ def evaluate(args):
     np.savez_compressed(report / 'windows.npz', samples=feeder.sample_name, lengths=lengths,
                         **{f'frames_{count}_seed_{seed}': np.stack(pair, axis=1)
                            for (count, seed), pair in windows.items()})
-    metadata = dict(data=str(args.data), data_sha256=args.data_digest, split=split,
+    metadata = dict(stage=args.stage, data=str(args.data), data_sha256=args.data_digest, split=split,
                     samples=len(feeder), epoch=FINAL_EPOCH,
                     device=torch.cuda.get_device_name(device), torch_version=str(torch.__version__),
-                    checkpoints={key: str(path) for key, path in checkpoints.items()})
+                    checkpoints={key: str(path) for key, path in checkpoints.items()},
+                    checkpoint_sha256={key: file_digest(path) for key, path in checkpoints.items()})
     (report / 'metadata.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
 
     rows, recovery_rows = [], []
@@ -282,7 +327,7 @@ def evaluate(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('train', 'evaluate'))
-    parser.add_argument('--stage', choices=('development', 'formal'), required=True)
+    parser.add_argument('--stage', choices=('development', 'formal', 'historical'), required=True)
     parser.add_argument('--models', nargs='+', choices=MODEL_CLASSES)
     parser.add_argument('--seeds', nargs='+', type=int, choices=SEEDS)
     parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
@@ -290,14 +335,17 @@ def main():
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--report', default='results', help='Unused directory name for an evaluation report')
     args = parser.parse_args()
+    default_models = {'development': ('mamba',), 'formal': MODEL_CLASSES, 'historical': HISTORICAL_RUNS}
+    args.models = tuple(dict.fromkeys(args.models or default_models[args.stage]))
+    args.seeds = tuple(dict.fromkeys(args.seeds or (SEEDS if args.stage == 'formal' else (1,))))
+    if args.stage == 'historical' and (args.action != 'evaluate' or args.seeds != (1,)
+                                       or not set(args.models) <= HISTORICAL_RUNS.keys()):
+        parser.error('The historical stage only evaluates seed-1 CTR-GCN and standard Mamba checkpoints')
     args.data = args.data.resolve(strict=True)
     args.out = args.out.resolve()
-    args.models = tuple(dict.fromkeys(args.models or (('mamba',) if args.stage == 'development' else MODEL_CLASSES)))
-    args.seeds = tuple(dict.fromkeys(args.seeds or ((1,) if args.stage == 'development' else SEEDS)))
     if args.report in ('', '.', '..') or Path(args.report).name != args.report:
         parser.error('--report must be a new directory name')
-    with args.data.open('rb') as stream:
-        args.data_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    args.data_digest = file_digest(args.data)
     if args.action == 'train':
         for model in args.models:
             for seed in args.seeds:

@@ -257,6 +257,19 @@ update. The freeze control copies the previous state. The duration rule also
 suppresses writes, and uses elapsed gap duration to increase state decay. It is
 a fixed, inference-only candidate evaluated against the freeze control.
 
+To evaluate existing seed-1 weights without training, use the historical stage:
+
+```bash
+python tools/run_frame_occlusion.py evaluate --stage historical
+```
+
+It checks the saved training configurations and uses `runs-65-*.pt` from
+`ctrgcn_joint_fast128` and `ctrgcn_mamba_joint_fast128`. Use `--models mamba`
+to evaluate the standard Mamba checkpoint and both state-update controls by
+themselves. Results go to `work_dir/ntu60/xsub/frame_protocol/historical/results`
+and use the official X-Sub test split. The report is a historical checkpoint
+evaluation on that split, outside method selection on the development split.
+
 ### Pretrained Models
 
 - Download pretrained models for producing the final results on NTU RGB+D 60&120 cross subject [[Google Drive]](https://drive.google.com/drive/folders/1C9XUAgnwrGelvl4mGGVZQW6akiapgdnd?usp=sharing).
