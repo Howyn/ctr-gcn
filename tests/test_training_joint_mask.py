@@ -1,4 +1,5 @@
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import sys
 import types
@@ -89,11 +90,13 @@ class TrainingMaskTests(unittest.TestCase):
         Feeder = self.feeder_class()
         data = np.ones((1, 8, 150), dtype=np.float32)
         labels = np.eye(60, dtype=np.float32)[:1]
-        archive = dict(x_train=data, x_test=data.copy(), y_train=labels, y_test=labels.copy())
-        with patch.object(np, 'load', return_value=archive):
-            train = Feeder('unused', split='train', joint_mask_prob=1, joint_mask_max=5,
-                           window_size=8, p_interval=[1])
-            test = Feeder('unused', split='test', window_size=8, p_interval=[1])
+        archive = BytesIO()
+        np.savez(archive, x_train=data, x_test=data.copy(), y_train=labels, y_test=labels.copy())
+        archive.seek(0)
+        train = Feeder(archive, split='train', joint_mask_prob=1, joint_mask_max=5,
+                       window_size=8, p_interval=[1])
+        archive.seek(0)
+        test = Feeder(archive, split='test', window_size=8, p_interval=[1])
         masked, label, index = train[0]
         clean, _, _ = test[0]
         self.assertEqual((label, index), (0, 0))
@@ -111,9 +114,11 @@ class TrainingMaskTests(unittest.TestCase):
         Feeder = self.feeder_class()
         data = np.ones((2, 8, 150), dtype=np.float32)
         labels = np.eye(60, dtype=np.float32)[:2]
-        with patch.object(np, 'load', return_value=dict(x_train=data, y_train=labels)):
-            dataset = Feeder('unused', split='train', random_rot=True, joint_mask_prob=1,
-                             joint_mask_max=5, window_size=8, p_interval=[1])
+        archive = BytesIO()
+        np.savez(archive, x_train=data, y_train=labels)
+        archive.seek(0)
+        dataset = Feeder(archive, split='train', random_rot=True, joint_mask_prob=1,
+                         joint_mask_max=5, window_size=8, p_interval=[1])
         batch, batch_labels, indices = next(iter(torch.utils.data.DataLoader(dataset, batch_size=2)))
         self.assertEqual(tuple(batch.shape), (2, 3, 8, 25, 2))
         self.assertEqual(batch.dtype, torch.float32)

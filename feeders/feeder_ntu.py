@@ -6,6 +6,15 @@ from feeders import tools
 from feeders.joint_mask import mask_training_joints
 
 
+def development_split(labels):
+    rng = np.random.default_rng(2026)
+    validation = np.zeros(len(labels), dtype=bool)
+    for action in np.unique(labels):
+        indices = rng.permutation(np.flatnonzero(labels == action))
+        validation[indices[:max(1, round(0.1 * len(indices)))]] = True
+    return np.flatnonzero(~validation), np.flatnonzero(validation)
+
+
 class Feeder(Dataset):
     def __init__(self, data_path, label_path=None, p_interval=1, split='train', random_choose=False, random_shift=False,
                  random_move=False, random_rot=False, window_size=-1, normalization=False, debug=False, use_mmap=False,
@@ -53,17 +62,19 @@ class Feeder(Dataset):
 
     def load_data(self):
         # data: N C V T M
-        npz_data = np.load(self.data_path)
-        if self.split == 'train':
-            self.data = npz_data['x_train']
-            self.label = np.where(npz_data['y_train'] > 0)[1]
-            self.sample_name = ['train_' + str(i) for i in range(len(self.data))]
-        elif self.split == 'test':
-            self.data = npz_data['x_test']
-            self.label = np.where(npz_data['y_test'] > 0)[1]
-            self.sample_name = ['test_' + str(i) for i in range(len(self.data))]
+        if self.split not in ('train', 'test', 'development', 'validation'):
+            raise ValueError(f'Unknown NTU split: {self.split}')
+        source = 'test' if self.split == 'test' else 'train'
+        with np.load(self.data_path) as npz_data:
+            self.data = npz_data[f'x_{source}']
+            labels = np.where(npz_data[f'y_{source}'] > 0)[1]
+        if self.split in ('development', 'validation'):
+            development, validation = development_split(labels)
+            self.indices = development if self.split == 'development' else validation
         else:
-            raise NotImplementedError('data split only supports train/test')
+            self.indices = np.arange(len(labels))
+        self.label = labels[self.indices]
+        self.sample_name = [f'{source}_{i}' for i in self.indices]
         N, T, _ = self.data.shape
         self.data = self.data.reshape((N, T, 2, 25, 3)).transpose(0, 4, 1, 3, 2)
 
@@ -80,7 +91,7 @@ class Feeder(Dataset):
         return self
 
     def __getitem__(self, index):
-        data_numpy = self.data[index]
+        data_numpy = self.raw_sample(index)
         label = self.label[index]
         data_numpy = np.array(data_numpy)
         valid_frame_num = np.sum(data_numpy.sum(0).sum(-1).sum(-1) != 0)
@@ -101,6 +112,9 @@ class Feeder(Dataset):
         if self.joint_mask_prob > 0:
             data_numpy = mask_training_joints(data_numpy, self.joint_mask_prob, self.joint_mask_max)
         return data_numpy, label, index
+
+    def raw_sample(self, index):
+        return self.data[self.indices[index]]
 
     def top_k(self, score, top_k):
         rank = score.argsort()

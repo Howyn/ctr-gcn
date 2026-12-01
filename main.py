@@ -95,6 +95,8 @@ def get_parser():
     # processor
     parser.add_argument(
         '--phase', default='train', help='must be train or test')
+    parser.add_argument('--train-final-only', action='store_true',
+                        help='train from scratch and save the final epoch without loading the test split')
     parser.add_argument(
         '--save-score',
         type=str2bool,
@@ -299,6 +301,8 @@ class Processor():
                 shuffle=True,
                 drop_last=True,
                 **loader_options)
+        if getattr(self.arg, 'train_final_only', False):
+            return
         self.data_loader['test'] = torch.utils.data.DataLoader(
             dataset=Feeder(**self.arg.test_feeder_args),
             batch_size=self.arg.test_batch_size,
@@ -695,7 +699,11 @@ class Processor():
                        'historical RNG state were not saved and cannot be restored.')
 
     def start(self):
-        if self.arg.phase == 'benchmark':
+        if getattr(self.arg, 'train_final_only', False):
+            for epoch in range(self.arg.num_epoch):
+                self.train(epoch, save_model=epoch + 1 == self.arg.num_epoch)
+            self.print_log(f'Final checkpoint saved at epoch {self.arg.num_epoch}.')
+        elif self.arg.phase == 'benchmark':
             self.benchmark()
         elif self.arg.phase == 'train':
             self.print_log('Parameters:\n{}\n'.format(str(vars(self.arg))))
@@ -767,6 +775,9 @@ if __name__ == '__main__':
         parser.set_defaults(**default_arg)
 
     arg = parser.parse_args()
+    if arg.train_final_only and (arg.phase != 'train' or arg.weights or arg.start_epoch
+                                 or arg.prior_best_weights):
+        parser.error('--train-final-only requires training from scratch')
     init_seed(arg.seed)
     if arg.fast:
         torch.set_num_threads(arg.cpu_threads)

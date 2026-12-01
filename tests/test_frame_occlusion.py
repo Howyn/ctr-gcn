@@ -1,0 +1,110 @@
+"""Regression checks for the fixed NTU60 frame-occlusion study."""
+
+import ast
+from pathlib import Path
+import sys
+import tempfile
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+from feeders.feeder_ntu import Feeder
+from feeders.frame_occlusion import effective_lengths, make_windows, mask_and_resize
+from model.mamba_frame_state import ScanInputs, isolate_gap, scan, token_mask
+from model.st_gcn_joint import Model
+from tools.run_frame_occlusion import summarize
+
+
+class FrameProtocolTests(unittest.TestCase):
+    def test_development_and_validation_only_read_disjoint_training_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'train_only.npz'
+            labels = np.eye(2)[np.repeat(np.arange(2), 10)]
+            np.savez(archive, x_train=np.ones((20, 5, 150), dtype=np.float32), y_train=labels)
+            development = Feeder(archive, split='development', p_interval=[1.0], window_size=64)
+            validation = Feeder(archive, split='validation', p_interval=[1.0], window_size=64)
+            self.assertEqual(len(development), 18)
+            self.assertEqual(len(validation), 2)
+            self.assertEqual(set(development.sample_name) & set(validation.sample_name), set())
+            np.testing.assert_array_equal(effective_lengths(validation), [5, 5])
+            self.assertEqual(validation[1][2], 1)
+
+    def test_window_and_resizing_keep_the_tail_at_its_clean_position(self):
+        lengths = np.array([5, 15, 100, 160])
+        starts, widths = make_windows(lengths, 20, 2026)
+        np.testing.assert_array_equal(widths, [5, 15, 20, 20])
+        self.assertTrue(np.all(starts + widths <= np.minimum(lengths, 100)))
+        np.testing.assert_array_equal(starts, make_windows(lengths, 20, 2026)[0])
+        raw = np.ones((3, 100, 25, 2), dtype=np.float32)
+        raw[:, 40:] = 3
+        data, missing = mask_and_resize(raw, 64, 20, 20)
+        np.testing.assert_array_equal(np.flatnonzero(missing), np.arange(20, 40))
+        np.testing.assert_array_equal(data[:, missing], 0)
+        np.testing.assert_array_equal(data[:, 40:], 3)
+        data, missing = mask_and_resize(raw, 100, 20, 30)
+        self.assertTrue(missing.any())
+        np.testing.assert_array_equal(data[:, missing], 0)
+
+    def test_final_only_training_never_evaluates_and_saves_only_final_epoch(self):
+        path = Path(__file__).resolve().parents[1] / 'main.py'
+        module = ast.parse(path.read_text(encoding='utf-8'))
+        processor = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == 'Processor')
+        start = next(node for node in processor.body if isinstance(node, ast.FunctionDef) and node.name == 'start')
+        namespace = {}
+        exec(compile(ast.Module(body=[start], type_ignores=[]), str(path), 'exec'), namespace)
+        calls = []
+        instance = SimpleNamespace(arg=SimpleNamespace(train_final_only=True, num_epoch=3),
+                                   train=lambda epoch, save_model: calls.append((epoch, save_model)),
+                                   print_log=lambda message: None)
+        namespace['start'](instance)
+        self.assertEqual(calls, [(0, False), (1, False), (2, True)])
+
+    def test_stgcn_joint_forward(self):
+        torch.set_num_threads(1)
+        model = Model().eval()
+        with torch.no_grad():
+            result = model(torch.randn(2, 3, 64, 25, 2))
+        self.assertEqual(result.shape, (2, 60))
+        self.assertTrue(torch.isfinite(result).all())
+
+    def test_summary_averages_masks_before_measuring_seed_variation(self):
+        rows = [dict(model='mamba', train_seed=seed, frames=frames, top1=score)
+                for seed, scores in enumerate(((90, 70, 80), (92, 80, 90)), 1)
+                for frames, score in zip((0, 10, 10), scores)]
+        per_seed, summary = summarize(rows, (0, 10))
+        self.assertEqual([row['occluded_mean'] for row in per_seed], [75, 85])
+        self.assertAlmostEqual(summary[0]['occluded_mean_std'], np.sqrt(50))
+
+
+class StateUpdateTests(unittest.TestCase):
+    def test_freeze_and_duration_change_only_the_masked_recurrence(self):
+        fake_kernel = ModuleType('mamba_ssm.ops.selective_scan_interface')
+        calls = []
+
+        def record(current, delta, transition, write, read, **kwargs):
+            calls.append((delta, write))
+            return current
+
+        fake_kernel.selective_scan_fn = record
+        values = torch.ones(1, 1, 4)
+        clean = ScanInputs(*(values for _ in range(5)))
+        damaged = ScanInputs(*(2 * values for _ in range(5)))
+        missing = token_mask(torch.tensor([[False] * 4 + [True] * 8 + [False] * 4]), 4, 1)
+        inputs = isolate_gap(clean, damaged, missing)
+        mamba = SimpleNamespace(A_log=torch.zeros(1, 1), D=torch.ones(1),
+                                dt_proj=SimpleNamespace(bias=torch.zeros(1)), out_proj=torch.nn.Identity())
+        with patch.dict(sys.modules, {fake_kernel.__name__: fake_kernel}):
+            scan(mamba, inputs, missing, 'freeze')
+            scan(mamba, inputs, missing, 'duration')
+        torch.testing.assert_close(calls[0][0], torch.tensor([[[1., 0., 0., 1.]]]))
+        torch.testing.assert_close(calls[0][1], calls[1][1])
+        torch.testing.assert_close(calls[1][1], torch.tensor([[[1., 0., 0., 1.]]]))
+        step = np.log(2) / 16
+        torch.testing.assert_close(calls[1][0], torch.tensor([[[1., step, 3 * step, 1.]]], dtype=torch.float32))
+
+
+if __name__ == '__main__':
+    unittest.main()

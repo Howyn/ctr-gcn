@@ -30,12 +30,17 @@ class Model(CTRGCN):
         # Do not run the backbone's generic initializer over the Mamba module:
         # the official block has specialized dt/A/D initialization.
 
-    def forward(self, x):
+    def temporal_tokens(self, x):
         features = self.forward_features(x)  # N, M, 256, T', 25
         batch, people, channels, frames, _ = features.shape
         # Pool joints only: keep time and each person's sequence separate.
         tokens = features.mean(dim=-1).permute(0, 1, 3, 2).contiguous()
-        tokens = tokens.view(batch * people, frames, channels)
-        tokens = tokens + self.temporal_mamba(self.temporal_norm(tokens))
-        pooled = tokens.view(batch, people, frames, channels).mean(dim=2).mean(dim=1)
+        return tokens.view(batch * people, frames, channels), people
+
+    def classify_tokens(self, tokens, people):
+        pooled = tokens.unflatten(0, (-1, people)).mean(dim=2).mean(dim=1)
         return self.fc(self.drop_out(pooled))
+
+    def forward(self, x):
+        tokens, people = self.temporal_tokens(x)
+        return self.classify_tokens(tokens + self.temporal_mamba(self.temporal_norm(tokens)), people)

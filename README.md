@@ -214,6 +214,49 @@ python main.py --config <work_dir>/config.yaml --work-dir <work_dir> --phase tes
 python ensemble.py --datasets ntu120/xsub --joint-dir work_dir/ntu120/csub/ctrgcn --bone-dir work_dir/ntu120/csub/ctrgcn_bone --joint-motion-dir work_dir/ntu120/csub/ctrgcn_motion --bone-motion-dir work_dir/ntu120/csub/ctrgcn_bone_motion
 ```
 
+### NTU60 Joint continuous-frame occlusion study
+
+Use the existing AutoDL PyTorch/Mamba environment and `data/ntu/NTU60_CS.npz`.
+Development defaults to the standard Mamba model with seed 1 and uses the
+stratified train/validation split. Formal runs use the complete official train
+split, three seeds, and the final epoch-65 checkpoint for each model.
+
+```bash
+python tools/run_frame_occlusion.py train --stage development
+python tools/run_frame_occlusion.py evaluate --stage development
+
+python tools/run_frame_occlusion.py train --stage formal
+python tools/run_frame_occlusion.py evaluate --stage formal
+```
+
+The formal run trains ST-GCN Joint, CTR-GCN Joint, and CTR-GCN + standard Mamba
+Joint under the same recipe. The ST-GCN implementation follows the
+[original architecture](https://github.com/yysijie/st-gcn/blob/master/net/st_gcn.py)
+and NTU spatial partition. Freeze and duration-dependent state retention reuse
+each seed's standard Mamba checkpoint. `--models` and `--seeds` select subsets of
+jobs. Completed jobs with the same data checksum can be reused. Existing report
+directories are preserved. Pass `--report NAME` to write a fresh evaluation.
+
+The evaluator masks 0, 10, 20, 30, 40, or 50 consecutive frames in the first 100
+valid positions, before resizing to 64 frames. Short clips retain their label
+and use the available length. The missing mask is reapplied after resampling.
+All evaluated models use the same windows with mask seeds 2026, 2027, and 2028.
+The formal report is under `work_dir/ntu60/xsub/frame_protocol/formal/results`.
+
+- `windows.npz` records original valid lengths and each mask's start and length.
+- `per_mask.csv`, `per_seed.csv`, and `summary.csv` report Top-1. The occluded
+  mean excludes clean evaluation. Standard deviation is across training seeds.
+- `scan_recovery.csv` measures RMS deviation from the clean Mamba output in the
+  four tokens after the gap, isolating the corrupted interval at the scan inputs.
+- `paper_comparison.csv` keeps the matched measurements distinguishable from
+  published RA-GCN, PD-GCN, and SkeleFormer (JMSF) results. Published rows retain
+  their preprocessing and modality differences, including differences in mask placement.
+
+Only Mamba tokens whose four-frame bins are fully missing use a modified state
+update. The freeze control copies the previous state. The duration rule also
+suppresses writes, and uses elapsed gap duration to increase state decay. It is
+a fixed, inference-only candidate evaluated against the freeze control.
+
 ### Pretrained Models
 
 - Download pretrained models for producing the final results on NTU RGB+D 60&120 cross subject [[Google Drive]](https://drive.google.com/drive/folders/1C9XUAgnwrGelvl4mGGVZQW6akiapgdnd?usp=sharing).
