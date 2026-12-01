@@ -168,13 +168,14 @@ def recovery_distances(mamba, clean_tokens, clean_input, damaged_scan, missing):
 
 def evaluate_condition(networks, loader, count, device, collect_recovery):
     import torch
-    from model.mamba_frame_state import prepare_scan, scan, token_mask
+    from model.mamba_frame_state import check_standard_scan, prepare_scan, scan, token_mask
 
     hits = {key: torch.zeros((), dtype=torch.long, device=device) for key in networks}
     for model, seed in networks:
         if model == 'mamba':
             for rule in RULES[1:]:
                 hits[f'mamba_{rule}', seed] = torch.zeros((), dtype=torch.long, device=device)
+    rules = RULES if count else RULES[:1]
     total = 0
     recovery = {}
     with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16):
@@ -190,28 +191,26 @@ def evaluate_condition(networks, loader, count, device, collect_recovery):
                     continue
                 mamba = network.temporal_mamba
                 tokens, people = network.temporal_tokens(data)
-                normalized = network.temporal_norm(tokens)
-                standard = mamba(normalized)
-                hits[model, seed] += (network.classify_tokens(tokens + standard, people).argmax(1) == targets).sum()
-                if count == 0:
-                    if total == 0:
-                        mask = token_mask(frames_missing, tokens.shape[1], people)
-                        explicit = scan(mamba, prepare_scan(mamba, normalized), mask, 'standard')
-                        torch.testing.assert_close(explicit.float(), standard.float(), atol=0.003, rtol=0.02)
-                    continue
+                clean_tokens = network.temporal_tokens(clean)[0] if collect_recovery else None
                 mask = token_mask(frames_missing, tokens.shape[1], people)
-                inputs = prepare_scan(mamba, normalized)
-                for rule in RULES[1:]:
-                    updated = scan(mamba, inputs, mask, rule)
-                    logits = network.classify_tokens(tokens + updated, people)
-                    hits[f'mamba_{rule}', seed] += (logits.argmax(1) == targets).sum()
-                if collect_recovery:
-                    clean_tokens, _ = network.temporal_tokens(clean)
-                    sums, counts = recovery_distances(mamba, network.temporal_norm(clean_tokens),
-                                                       clean, inputs, mask)
-                    if seed in recovery:
-                        sums, counts = sums + recovery[seed][0], counts + recovery[seed][1]
-                    recovery[seed] = sums, counts
+                # Use the identical FP32 projection and scan for every state update rule.
+                with torch.autocast('cuda', enabled=False):
+                    normalized = network.temporal_norm(tokens.float())
+                    inputs = prepare_scan(mamba, normalized)
+                    outputs = {rule: scan(mamba, inputs, mask, rule) for rule in rules}
+                    if count == 0 and total == 0:
+                        check_standard_scan(mamba, normalized, outputs['standard'])
+                        print(f'Mamba seed {seed}: FP32 scan agrees with upstream Mamba-1', flush=True)
+                    if clean_tokens is not None:
+                        clean_normalized = network.temporal_norm(clean_tokens.float())
+                        sums, counts = recovery_distances(mamba, clean_normalized, clean, inputs, mask)
+                        if seed in recovery:
+                            sums, counts = sums + recovery[seed][0], counts + recovery[seed][1]
+                        recovery[seed] = sums, counts
+                for rule, output in outputs.items():
+                    name = model if rule == 'standard' else f'{model}_{rule}'
+                    logits = network.classify_tokens(tokens + output, people)
+                    hits[name, seed] += (logits.argmax(1) == targets).sum()
             total += len(targets)
     if total != len(loader.dataset) or total == 0:
         raise RuntimeError('Evaluation did not cover the requested split')
@@ -271,7 +270,7 @@ def evaluate(args):
 
     device = torch.device('cuda', args.device)
     torch.set_num_threads(1)
-    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
     networks, checkpoints = {}, {}
@@ -293,6 +292,7 @@ def evaluate(args):
     metadata = dict(stage=args.stage, data=str(args.data), data_sha256=args.data_digest, split=split,
                     samples=len(feeder), epoch=FINAL_EPOCH,
                     device=torch.cuda.get_device_name(device), torch_version=str(torch.__version__),
+                    mamba_scan_precision='fp32' if 'mamba' in args.models else None,
                     checkpoints={key: str(path) for key, path in checkpoints.items()},
                     checkpoint_sha256={key: file_digest(path) for key, path in checkpoints.items()})
     (report / 'metadata.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')

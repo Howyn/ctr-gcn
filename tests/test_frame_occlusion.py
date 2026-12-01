@@ -14,7 +14,7 @@ import yaml
 
 from feeders.feeder_ntu import Feeder
 from feeders.frame_occlusion import effective_lengths, make_windows, mask_and_resize
-from model.mamba_frame_state import ScanInputs, isolate_gap, scan, token_mask
+from model.mamba_frame_state import ScanInputs, check_standard_scan, isolate_gap, scan, token_mask
 from model.st_gcn_joint import Model
 from tools import run_frame_occlusion
 from tools.run_frame_occlusion import summarize
@@ -114,7 +114,9 @@ class StateUpdateTests(unittest.TestCase):
         calls = []
 
         def record(current, delta, transition, write, read, **kwargs):
-            calls.append((delta, write))
+            self.assertTrue(kwargs['delta_softplus'])
+            effective_step = torch.nn.functional.softplus(delta + kwargs['delta_bias'][None, :, None])
+            calls.append((effective_step, write))
             return current
 
         fake_kernel.selective_scan_fn = record
@@ -123,16 +125,35 @@ class StateUpdateTests(unittest.TestCase):
         damaged = ScanInputs(*(2 * values for _ in range(5)))
         missing = token_mask(torch.tensor([[False] * 4 + [True] * 8 + [False] * 4]), 4, 1)
         inputs = isolate_gap(clean, damaged, missing)
+        bias = torch.tensor([-1.25])
         mamba = SimpleNamespace(A_log=torch.zeros(1, 1), D=torch.ones(1),
-                                dt_proj=SimpleNamespace(bias=torch.zeros(1)), out_proj=torch.nn.Identity())
+                                dt_proj=SimpleNamespace(bias=bias), out_proj=torch.nn.Identity())
         with patch.dict(sys.modules, {fake_kernel.__name__: fake_kernel}):
             scan(mamba, inputs, missing, 'freeze')
             scan(mamba, inputs, missing, 'duration')
-        torch.testing.assert_close(calls[0][0], torch.tensor([[[1., 0., 0., 1.]]]))
+        observed = torch.nn.functional.softplus(1 + bias).item()
+        torch.testing.assert_close(calls[0][0], torch.tensor([[[observed, 0., 0., observed]]]))
         torch.testing.assert_close(calls[0][1], calls[1][1])
         torch.testing.assert_close(calls[1][1], torch.tensor([[[1., 0., 0., 1.]]]))
-        step = np.log(2) / 16
-        torch.testing.assert_close(calls[1][0], torch.tensor([[[1., step, 3 * step, 1.]]], dtype=torch.float32))
+        step = torch.nn.functional.softplus(bias).item() / 16
+        torch.testing.assert_close(calls[1][0], torch.tensor([[[observed, step, 3 * step, observed]]]))
+
+    def test_standard_scan_check_uses_native_unfused_forward_and_rejects_disagreement(self):
+        class MambaReference:
+            use_fast_path = True
+
+            def __call__(self, tokens):
+                if self.use_fast_path:
+                    raise RuntimeError('Expected the native unfused forward')
+                return tokens
+
+        mamba = MambaReference()
+        tokens = torch.ones(1, 2, 3)
+        check_standard_scan(mamba, tokens, tokens.clone())
+        self.assertTrue(mamba.use_fast_path)
+        with self.assertRaises(AssertionError):
+            check_standard_scan(mamba, tokens, tokens + 0.02)
+        self.assertTrue(mamba.use_fast_path)
 
 
 if __name__ == '__main__':

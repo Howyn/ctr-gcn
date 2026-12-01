@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 class ScanInputs(NamedTuple):
     current: torch.Tensor
-    step: torch.Tensor
+    step_logits: torch.Tensor
     write: torch.Tensor
     read: torch.Tensor
     gate: torch.Tensor
@@ -36,33 +36,48 @@ def prepare_scan(mamba, tokens):
                                bias=mamba.conv1d.bias, activation=mamba.activation)
     projected = mamba.x_proj(current.transpose(1, 2))
     step, write, read = projected.split((mamba.dt_rank, mamba.d_state, mamba.d_state), dim=-1)
-    step = F.linear(step, mamba.dt_proj.weight).float() + mamba.dt_proj.bias.float()
-    return ScanInputs(current, F.softplus(step).transpose(1, 2), write.transpose(1, 2),
+    step_logits = F.linear(step, mamba.dt_proj.weight)
+    return ScanInputs(current, step_logits.transpose(1, 2), write.transpose(1, 2),
                       read.transpose(1, 2), gate)
 
 
 def scan(mamba, inputs, missing, rule):
     from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
 
-    current, step, write, read, gate = inputs
+    current, step_logits, write, read, gate = inputs
+    bias = mamba.dt_proj.bias.float()
     if rule != 'standard':
         missing = missing[:, None, :]
         write = write.masked_fill(missing, 0)
         if rule == 'freeze':
             # Identity transition and zero write preserve the previous hidden state.
-            step = step.masked_fill(missing, 0)
+            step_logits = step_logits.masked_fill(missing, -torch.inf)
         elif rule == 'duration':
             # Cumulative elapsed step during a gap is base_step * (gap_tokens / 4)^2.
-            age = missing_run_length(missing)
-            base_step = F.softplus(mamba.dt_proj.bias.float())[None, :, None]
-            step = torch.where(missing, base_step * (2 * age - 1) / 16, step)
+            age = missing_run_length(missing).clamp_min(1)
+            elapsed_step = F.softplus(bias)[None, :, None] * (2 * age - 1) / 16
+            # Invert softplus for the gap so the kernel still handles observed tokens normally.
+            gap_logits = elapsed_step + torch.log(-torch.expm1(-elapsed_step)) - bias[None, :, None]
+            step_logits = torch.where(missing, gap_logits, step_logits)
         else:
             raise ValueError(f'Unknown state update rule: {rule}')
     output = selective_scan_fn(
-        current.contiguous(), step.to(current.dtype).contiguous(), -mamba.A_log.float().exp(),
+        current.contiguous(), step_logits.contiguous(), -mamba.A_log.float().exp(),
         write.contiguous(), read.contiguous(), D=mamba.D.float(), z=gate.contiguous(),
+        delta_bias=bias, delta_softplus=True,
     )
     return mamba.out_proj(output.transpose(1, 2))
+
+
+def check_standard_scan(mamba, tokens, explicit):
+    """Compare the shared scan with the upstream unfused Mamba-1 forward in FP32."""
+    fast_path = mamba.use_fast_path
+    mamba.use_fast_path = False
+    try:
+        native = mamba(tokens)
+    finally:
+        mamba.use_fast_path = fast_path
+    torch.testing.assert_close(explicit, native, atol=0.0003, rtol=0.0002)
 
 
 def isolate_gap(clean, occluded, missing):

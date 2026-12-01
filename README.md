@@ -256,6 +256,8 @@ Only Mamba tokens whose four-frame bins are fully missing use a modified state
 update. The freeze control copies the previous state. The duration rule also
 suppresses writes, and uses elapsed gap duration to increase state decay. It is
 a fixed, inference-only candidate evaluated against the freeze control.
+All three rules use the same FP32 Mamba projections and scan. The first clean
+batch checks the standard rule against the upstream unfused Mamba-1 forward.
 
 To evaluate existing seed-1 weights without training, use the historical stage:
 
