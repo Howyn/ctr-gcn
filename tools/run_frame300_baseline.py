@@ -212,23 +212,24 @@ def evaluate_top1(model, dataset, config, device):
     return 100 * hits.item() / total
 
 
-def evaluate(config, receipt, report, *, preset):
+def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoint=None):
     import numpy as np
     import torch
 
     from feeders.feeder_ntu_frame300 import (ALIGNED_FRAMES, FRAME_COUNTS, MASK_SEEDS, OCCLUSION_PREFIX,
                                             OccludedFrames, window_starts)
 
-    model, feeder, device = load_evaluation(config, receipt['checkpoint'])
-    clean_only = preset in ('clean-12', 'clean-18', 'continue-clean-20', 'rotate-clean-18')
+    model, feeder, device = load_evaluation(config, checkpoint or receipt['checkpoint'])
+    clean_only = not mask_all_copies and preset in ('clean-12', 'clean-18', 'continue-clean-20', 'rotate-clean-18')
     frame_counts = (0,) if clean_only else FRAME_COUNTS
-    mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' else MASK_SEEDS
+    mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' or mask_all_copies else MASK_SEEDS
     windows, rows = {}, []
     for count in frame_counts:
         for seed in (mask_seeds if count else (MASK_SEEDS[0],)):
             starts = window_starts(len(feeder), count, seed)
             windows[f'frames_{count}_seed_{seed}'] = starts
-            top1 = evaluate_top1(model, OccludedFrames(feeder, starts, count), config, device)
+            dataset = OccludedFrames(feeder, starts, count, mask_all_copies=mask_all_copies and count > 0)
+            top1 = evaluate_top1(model, dataset, config, device)
             print(f'{count} frames, seed {seed if count else "clean"}: {top1:.3f}% ({len(feeder)} samples)',
                   flush=True)
             rows.append(dict(model='ctrgcn_mamba_frame300', train_seed=config['seed'], frames=count,
@@ -247,6 +248,7 @@ def evaluate(config, receipt, report, *, preset):
         json_write(temporary / 'baseline.json', dict(receipt, scores=run_rows[0], artifacts=artifacts,
                    aligned_frames=ALIGNED_FRAMES, occlusion_prefix=OCCLUSION_PREFIX, frame_counts=frame_counts,
                    mask_seeds=() if clean_only else mask_seeds, split='NTU60 X-Sub test', samples=len(feeder),
+                   mask_policy='all_copies' if mask_all_copies else 'window_only',
                    gpu=torch.cuda.get_device_name(device), torch_version=str(torch.__version__)))
         temporary.rename(report)
 
@@ -261,11 +263,8 @@ def verify_report(report, receipt):
     return metadata
 
 
-def audit_frame_copies(args):
-    import numpy as np
+def load_completed_evaluation(args):
     import yaml
-
-    from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS, OccludedFrames
 
     train_dir = args.out / 'train'
     report = args.out / 'results'
@@ -276,14 +275,36 @@ def audit_frame_copies(args):
     for path, key in ((snapshot, 'launch_config_sha256'), (args.data, 'data_sha256'),
                       (checkpoint, 'checkpoint_sha256')):
         if digest(path) != receipt[key]:
-            raise ValueError(f'The audit requires the original evaluation inputs: {path}')
+            raise ValueError(f'Expected the original evaluation input: {path}')
 
     config = yaml.safe_load(snapshot.read_text(encoding='utf-8'))
     config['device'] = [args.device]
     config['test_feeder_args']['data_path'] = str(args.data)
     if args.batch_size is not None:
         config['test_batch_size'] = args.batch_size
+    return config, receipt, metadata, checkpoint
 
+
+def evaluate_all_copies(args):
+    config, receipt, _, checkpoint = load_completed_evaluation(args)
+    report = args.out / 'results_all_copies'
+    if not report.exists():
+        print(f'Evaluating the saved checkpoint across all frame counts: {checkpoint}', flush=True)
+        evaluate(config, receipt, report, preset=args.preset, mask_all_copies=True, checkpoint=checkpoint)
+    metadata = verify_report(report, receipt)
+    if metadata['mask_policy'] != 'all_copies':
+        raise ValueError(f'Expected an all-copies evaluation report: {report}')
+    print(f'All-copies occluded mean: {metadata["scores"]["occluded_mean"]:.3f}%', flush=True)
+    print(f'Saved results: {report / "summary.csv"}', flush=True)
+
+
+def audit_frame_copies(args):
+    import numpy as np
+
+    from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS, OccludedFrames
+
+    report = args.out / 'results'
+    config, receipt, metadata, checkpoint = load_completed_evaluation(args)
     all_counts = args.audit_frame_copies == 'all'
     counts = FRAME_COUNTS[1:] if all_counts else (50,)
     seed = MASK_SEEDS[0]
@@ -327,6 +348,8 @@ def run(args):
         check_shutdown_command(SHUTDOWN)
     if args.audit_frame_copies:
         audit_frame_copies(args)
+    elif args.evaluate_all_copies:
+        evaluate_all_copies(args)
     else:
         check_archive(args.data)
         data_sha256 = digest(args.data)
@@ -366,6 +389,8 @@ def main():
     mode.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
     mode.add_argument('--audit-frame-copies', nargs='?', const='50', choices=('50', 'all'),
                       help='Replay 50 frames (default) or all nonzero conditions, masking all repeated copies')
+    mode.add_argument('--evaluate-all-copies', action='store_true',
+                      help='Evaluate a saved checkpoint at all six lengths, masking all repeated copies')
     parser.add_argument('--shutdown', action='store_true', help='Power off only after verifying saved results')
     args = parser.parse_args()
     if not sys.platform.startswith('linux'):

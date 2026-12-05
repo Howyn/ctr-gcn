@@ -122,7 +122,7 @@ class Frame300ShutdownTests(unittest.TestCase):
         for failing_stage in ('train', 'evaluate', 'verify_report', None):
             with self.subTest(failing_stage=failing_stage), tempfile.TemporaryDirectory() as directory:
                 args = SimpleNamespace(data=Path('data.npz'), out=Path(directory), shutdown=True, preset='clean-12',
-                                       audit_frame_copies=False)
+                                       audit_frame_copies=False, evaluate_all_copies=False)
                 with patch.multiple(baseline, **{name: DEFAULT for name in (
                         'read_config', 'check_shutdown_command', 'check_archive', 'digest', 'train',
                         'evaluate', 'verify_report', 'request_shutdown')}) as stages, \
@@ -262,3 +262,33 @@ class Frame300BudgetTests(unittest.TestCase):
             self.assertEqual(result['mask_seeds'], [])
             self.assertEqual(result['scores']['frames_0'], 85.5)
             self.assertNotIn('occluded_mean', result['scores'])
+
+    def test_clean18_checkpoint_evaluates_six_lengths_without_entering_training(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            archive = out / 'ntu.npz'
+            xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+            np.savez(archive, x_test=xyz, y_test=[[1]])
+            feeder = Feeder(archive, split='test')
+            receipt = {'epoch': 18, 'checkpoint': 'runs-18-22536.pt'}
+            checkpoint = out / 'train' / receipt['checkpoint']
+            args = SimpleNamespace(out=out, preset='clean-18', shutdown=False, audit_frame_copies=False,
+                                   evaluate_all_copies=True)
+            with patch.object(baseline, 'load_completed_evaluation', return_value=({'seed': 1}, receipt, {}, checkpoint)), \
+                    patch.object(baseline, 'load_evaluation', return_value=(None, feeder, None)) as load, \
+                    patch.object(baseline, 'evaluate_top1', side_effect=[86, 80, 70, 60, 50, 40]) as score, \
+                    patch.object(baseline, 'train') as train, patch('torch.cuda.get_device_name', return_value='test GPU'):
+                baseline.run(args)
+            train.assert_not_called()
+            load.assert_called_once_with({'seed': 1}, checkpoint)
+            self.assertFalse((out / 'results').exists())
+            datasets = [call.args[1] for call in score.call_args_list]
+            self.assertEqual([item.count for item in datasets], list(FRAME_COUNTS))
+            self.assertEqual([item.mask_all_copies for item in datasets], [False, True, True, True, True, True])
+            for dataset in datasets:
+                np.testing.assert_array_equal(dataset.starts, window_starts(1, dataset.count, 2026))
+            result = baseline.verify_report(out / 'results_all_copies', receipt)
+            self.assertEqual(result['frame_counts'], list(FRAME_COUNTS))
+            self.assertEqual(result['mask_seeds'], [2026])
+            self.assertEqual(result['scores']['frames_0'], 86)
+            self.assertEqual(result['scores']['occluded_mean'], 60)
