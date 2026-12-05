@@ -19,11 +19,12 @@ from tools.run_frame_occlusion import summarize, write_csv
 
 CONFIG = ROOT / 'config/nturgbd-cross-subject/ctrgcn_mamba_frame300.yaml'
 DEFAULT_OUT = ROOT / 'work_dir/ntu60/xsub/ctrgcn_mamba_frame300'
+CLEAN12_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean12')
 SHUTDOWN = Path('/usr/bin/shutdown')
 SPLIT_SIZES = {'train': 40091, 'test': 16487}
 
 
-def read_config(args):
+def read_config(args, *, data_sha256=None):
     import yaml
 
     config = yaml.safe_load(CONFIG.read_text(encoding='utf-8'))
@@ -32,6 +33,23 @@ def read_config(args):
         config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
     elif args.preset == 'clean-12':
         config.update(num_epoch=12, warm_up_epoch=1, step=[7, 10])
+    elif args.preset == 'continue-clean-20':
+        if args.out.resolve() == CLEAN12_OUT.resolve():
+            raise ValueError('Use a separate --out for the continuation run.')
+        source = CLEAN12_OUT / 'train'
+        snapshot = source / 'launch.yaml'
+        receipt = json.loads((source / 'completed.json').read_text(encoding='utf-8'))
+        checkpoint = source / Path(receipt['checkpoint']).name
+        config = yaml.safe_load(snapshot.read_text(encoding='utf-8'))
+        if (receipt['epoch'] != 12 or config['num_epoch'] != 12 or config.get('weights')
+                or not config.get('train_final_only') or not checkpoint.name.startswith('runs-12-')):
+            raise ValueError(f'Expected the completed clean-12 training run in {source}')
+        if data_sha256 is not None and (data_sha256 != receipt['data_sha256']
+                or digest(checkpoint) != receipt['checkpoint_sha256']
+                or digest(snapshot) != receipt['launch_config_sha256']):
+            raise ValueError(f'Continuation inputs differ from the completed clean-12 run in {source}')
+        config.update(work_dir=str(args.out / 'train'), device=[args.device], weights=str(checkpoint), start_epoch=12,
+                      num_epoch=20, warm_up_epoch=0, base_lr=0.001, lr_decay_rate=0.25, step=[17])
     if args.batch_size is not None:
         config.update(batch_size=args.batch_size, test_batch_size=args.batch_size)
     for split in SPLIT_SIZES:
@@ -70,7 +88,7 @@ def smoke(config):
                for _ in range(config['batch_size'])]
     data = torch.from_numpy(np.stack(samples)).to(device)
     labels = torch.arange(len(data), device=device) % config['model_args']['num_class']
-    optimizer = torch.optim.SGD(model.parameters(), lr=config['base_lr'] / config['warm_up_epoch'],
+    optimizer = torch.optim.SGD(model.parameters(), lr=config['base_lr'] / max(1, config['warm_up_epoch']),
                                 momentum=0.9, nesterov=config['nesterov'],
                                 weight_decay=config['weight_decay'])
     scaler = torch.amp.GradScaler('cuda', enabled=config['amp'])
@@ -103,6 +121,10 @@ def train(config, data_sha256, revision, *, preset):
     record = work / 'completed.json'
     expected = {'data_sha256': data_sha256, 'git_commit': revision,
                 'epoch': config['num_epoch'], 'training_seed': config['seed']}
+    if config.get('weights'):
+        expected.update(initial_checkpoint=config['weights'], resumed_from_epoch=config['start_epoch'],
+                        initial_checkpoint_sha256=digest(config['weights']),
+                        continuation='weights_only')
     if work.exists():
         if not record.is_file():
             raise RuntimeError(f'Incomplete training found at {work}. Use a fresh --out for retraining.')
@@ -191,7 +213,7 @@ def evaluate(config, receipt, report, *, preset):
                                             OccludedFrames, window_starts)
 
     model, feeder, device = load_evaluation(config, receipt['checkpoint'])
-    clean_only = preset == 'clean-12'
+    clean_only = preset in ('clean-12', 'continue-clean-20')
     frame_counts = (0,) if clean_only else FRAME_COUNTS
     mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' else MASK_SEEDS
     windows, rows = {}, []
@@ -299,10 +321,11 @@ def run(args):
     if args.audit_frame_copies:
         audit_frame_copies(args)
     else:
-        config = read_config(args)
         check_archive(args.data)
+        data_sha256 = digest(args.data)
+        config = read_config(args, data_sha256=data_sha256)
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-        receipt = train(config, digest(args.data), revision, preset=args.preset)
+        receipt = train(config, data_sha256, revision, preset=args.preset)
         report = args.out / 'results'
         if not report.exists():
             evaluate(config, receipt, report, preset=args.preset)
@@ -325,6 +348,8 @@ def main():
                          help='Train for 7 epochs and use one fixed mask seed per occlusion length')
     presets.add_argument('--clean-12', dest='preset', action='store_const', const='clean-12',
                          help='Train from scratch for 12 epochs and evaluate only clean Top-1')
+    presets.add_argument('--continue-clean-20', dest='preset', action='store_const', const='continue-clean-20',
+                         help='Continue the saved clean-12 model through epoch 20 and evaluate clean Top-1')
     parser.set_defaults(preset='standard')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
@@ -337,7 +362,8 @@ def main():
     if args.device < 0 or (args.batch_size is not None and args.batch_size < 1):
         parser.error('Device must be nonnegative and batch size must be positive.')
     if args.out is None:
-        suffix = {'standard': '', 'one-hour': '_1h', 'clean-12': '_clean12'}[args.preset]
+        suffix = {'standard': '', 'one-hour': '_1h', 'clean-12': '_clean12',
+                  'continue-clean-20': '_clean20_resume'}[args.preset]
         args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + suffix)
     if args.smoke_only:
         smoke(read_config(args))

@@ -187,6 +187,33 @@ class Frame300BudgetTests(unittest.TestCase):
         self.assertTrue(clean['train_final_only'])
         self.assertFalse(clean.get('weights'))
 
+    def test_continue20_uses_the_verified_epoch12_weights_and_schedule(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            original = workspace / 'clean12'
+            train = original / 'train'
+            train.mkdir(parents=True)
+            args = SimpleNamespace(out=original, data=workspace / 'ntu.npz',
+                                   device=0, batch_size=None, preset='clean-12')
+            clean12 = baseline.read_config(args)
+            snapshot, checkpoint = train / 'launch.yaml', train / 'runs-12-15024.pt'
+            snapshot.write_text(yaml.safe_dump(clean12), encoding='utf-8')
+            checkpoint.write_bytes(b'model weights')
+            baseline.json_write(train / 'completed.json', dict(epoch=12, checkpoint=str(checkpoint),
+                                launch_config_sha256=baseline.digest(snapshot), data_sha256='ntu',
+                                checkpoint_sha256=baseline.digest(checkpoint)))
+            args.preset, args.out = 'continue-clean-20', workspace / 'clean20'
+            with patch.object(baseline, 'CLEAN12_OUT', original):
+                config = baseline.read_config(args, data_sha256='ntu')
+                self.assertEqual(config, dict(clean12, work_dir=str(args.out / 'train'), weights=str(checkpoint),
+                                             start_epoch=12, num_epoch=20, warm_up_epoch=0, base_lr=0.001,
+                                             lr_decay_rate=0.25, step=[17]))
+                checkpoint.write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError, 'inputs differ'):
+                    baseline.read_config(args, data_sha256='ntu')
+
     def test_clean12_only_evaluates_zero_frames_and_writes_a_verified_report(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)

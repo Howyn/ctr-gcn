@@ -96,7 +96,7 @@ def get_parser():
     parser.add_argument(
         '--phase', default='train', help='must be train or test')
     parser.add_argument('--train-final-only', action='store_true',
-                        help='train from scratch and save the final epoch without loading the test split')
+                        help='save the final epoch without loading the test split')
     parser.add_argument(
         '--save-score',
         type=str2bool,
@@ -391,10 +391,11 @@ class Processor():
         self.loss = nn.CrossEntropyLoss().cuda(output_device)
 
         if self.arg.weights:
+            strict_weights = self.arg.prior_best_weights or getattr(self.arg, 'train_final_only', False)
             try:
                 _, self.global_step = checkpoint_position(self.arg.weights)
             except ValueError:
-                if self.arg.prior_best_weights:
+                if strict_weights:
                     raise
                 self.global_step = 0
             self.print_log('Load weights from {}.'.format(self.arg.weights))
@@ -415,7 +416,7 @@ class Processor():
                         else:
                             self.print_log('Can Not Remove Weights: {}.'.format(key))
 
-            if self.arg.prior_best_weights:
+            if strict_weights:
                 if self.arg.ignore_weights:
                     raise ValueError('Weights-only continuation must not ignore model weights.')
                 self.model.load_state_dict(weights, strict=True)
@@ -700,7 +701,10 @@ class Processor():
 
     def start(self):
         if getattr(self.arg, 'train_final_only', False):
-            for epoch in range(self.arg.num_epoch):
+            start_epoch = getattr(self.arg, 'start_epoch', 0)
+            if start_epoch:
+                self.print_log('Continuing from model weights with a fresh optimizer, AMP scaler and RNG state.')
+            for epoch in range(start_epoch, self.arg.num_epoch):
                 self.train(epoch, save_model=epoch + 1 == self.arg.num_epoch)
             self.print_log(f'Final checkpoint saved at epoch {self.arg.num_epoch}.')
         elif self.arg.phase == 'benchmark':
@@ -775,9 +779,18 @@ if __name__ == '__main__':
         parser.set_defaults(**default_arg)
 
     arg = parser.parse_args()
-    if arg.train_final_only and (arg.phase != 'train' or arg.weights or arg.start_epoch
-                                 or arg.prior_best_weights):
-        parser.error('--train-final-only requires training from scratch')
+    if arg.train_final_only:
+        if arg.phase != 'train' or arg.prior_best_weights:
+            parser.error('--train-final-only requires training without prior-best selection')
+        if arg.weights:
+            try:
+                source_epoch, _ = checkpoint_position(arg.weights)
+            except ValueError as error:
+                parser.error(str(error))
+            if source_epoch != arg.start_epoch or arg.start_epoch >= arg.num_epoch:
+                parser.error('--train-final-only requires the checkpoint epoch to match --start-epoch before the final epoch')
+        elif arg.start_epoch:
+            parser.error('--train-final-only requires --weights to continue from a nonzero epoch')
     init_seed(arg.seed)
     if arg.fast:
         torch.set_num_threads(arg.cpu_threads)

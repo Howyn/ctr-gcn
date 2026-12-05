@@ -63,6 +63,10 @@ class FrameProtocolTests(unittest.TestCase):
                                    print_log=lambda message: None)
         namespace['start'](instance)
         self.assertEqual(calls, [(0, False), (1, False), (2, True)])
+        calls.clear()
+        instance.arg.start_epoch, instance.arg.num_epoch = 12, 20
+        namespace['start'](instance)
+        self.assertEqual(calls, [(epoch, epoch == 19) for epoch in range(12, 20)])
 
     def test_stgcn_joint_forward(self):
         torch.set_num_threads(1)
