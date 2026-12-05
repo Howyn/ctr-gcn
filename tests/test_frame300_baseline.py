@@ -113,6 +113,12 @@ class Frame300FeatureTests(unittest.TestCase):
 
 class Frame300AblationTests(unittest.TestCase):
     def test_reuses_saved_windows_and_writes_paired_predictions(self):
+        self.check_report(factorial=False)
+
+    def test_factorial_reports_all_saved_frame_counts_and_combined_effect(self):
+        self.check_report(factorial=True)
+
+    def check_report(self, *, factorial):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
             source = out / 'results_all_copies'
@@ -121,14 +127,16 @@ class Frame300AblationTests(unittest.TestCase):
             xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
             np.savez(archive, x_test=np.repeat(xyz, 2, axis=0), y_test=[[1], [1]])
             feeder = Feeder(archive, split='test')
-            starts = {f'frames_{count}_seed_2026': [count // 10, count // 5] for count in ablation.COUNTS}
+            counts = FRAME_COUNTS if factorial else ablation.COUNTS
+            starts = {f'frames_{count}_seed_2026': [count // 10, count // 5] for count in counts}
             np.savez(source / 'windows.npz', samples=feeder.sample_name, **starts)
-            args = SimpleNamespace(out=out, report=out / 'results_state_ablation')
+            args = SimpleNamespace(out=out, report=out / 'report', pool_write_factorial=factorial)
             receipt = dict(checkpoint_sha256='checkpoint', data_sha256='data', launch_config_sha256='config')
-            metadata = dict(mask_policy='all_copies', frame_counts=ablation.COUNTS,
+            metadata = dict(mask_policy='all_copies', frame_counts=counts,
                             artifacts={'windows.npz': baseline.digest(source / 'windows.npz')},
-                            scores={f'frames_{count}': 50.0 for count in ablation.COUNTS})
-            predictions = np.array([[0, 1]] * 3 + [[0, 0], [1, 0], [1, 1]])
+                            scores={f'frames_{count}': 50.0 for count in counts})
+            predictions = np.array([[0, 1]] * 4 + [[0, 0]] if factorial
+                                   else [[0, 1]] * 3 + [[0, 0], [1, 0], [1, 1]])
             recovery = np.zeros((len(ablation.STATE_RULES), ablation.POST_GAP))
             with patch.object(ablation, 'load_completed_evaluation', return_value=({}, receipt, {}, 'runs.pt')), \
                     patch.object(ablation, 'verify_report', return_value=metadata), \
@@ -136,15 +144,42 @@ class Frame300AblationTests(unittest.TestCase):
                     patch.object(ablation, 'evaluate_condition', return_value=(predictions, {}, recovery, 2)) as score, \
                     patch.object(torch.cuda, 'get_device_name', return_value='test GPU'):
                 ablation.run(args)
-            for count, call in zip(ablation.COUNTS, score.call_args_list):
+            self.assertEqual(score.call_count, len(counts))
+            for count, call in zip(counts, score.call_args_list):
                 dataset = call.args[1]
                 self.assertTrue(dataset.mask_all_copies and dataset.include_missing)
                 np.testing.assert_array_equal(dataset.starts, starts[f'frames_{count}_seed_2026'])
             with np.load(args.report / 'predictions.npz') as saved:
                 np.testing.assert_array_equal(saved['frames_50'], predictions)
-            rows = (args.report / 'top1.csv').read_text(encoding='utf-8')
-            self.assertIn('50,write_only,100.0,50.0,1,0', rows)
-            self.assertIn('50,freeze,50.0,0.0,1,1', rows)
+            if factorial:
+                rows = (args.report / 'factorial.csv').read_text(encoding='utf-8')
+                self.assertIn('50,50.0,50.0,50.0,100.0,50.0,50.0,50.0', rows)
+            else:
+                rows = (args.report / 'top1.csv').read_text(encoding='utf-8')
+                self.assertIn('50,write_only,100.0,50.0,1,0', rows)
+                self.assertIn('50,freeze,50.0,0.0,1,1', rows)
+
+    def test_combination_pools_the_write_suppressed_residual(self):
+        class SyntheticGap(list):
+            count = 50
+
+        def classify(features):
+            return torch.cat((torch.zeros_like(features), features), dim=-1)
+
+        masks = torch.tensor([False] * 4 + [True] * 4)
+        dataset = SyntheticGap([(torch.zeros(3, 8, 1, 1), 1, 0, masks)])
+        model = SimpleNamespace(temporal_tokens=lambda _: (torch.zeros(1, 2, 1), 1),
+                                temporal_mamba=torch.nn.Identity(), temporal_norm=torch.nn.Identity(),
+                                classify_tokens=lambda tokens, _: classify(tokens.mean(dim=1)),
+                                fc=classify, drop_out=torch.nn.Identity())
+        outputs = {'standard': torch.tensor([[[-1.], [-4.]]]), 'write_only': torch.tensor([[[1.], [-4.]]])}
+        config = dict(test_batch_size=1, num_worker=0, amp=False)
+        with patch.object(ablation, 'prepare_scan'), \
+                patch.object(ablation, 'scan', side_effect=lambda _, inputs, missing, rule: outputs[rule]):
+            prediction, coverage, _, _ = ablation.evaluate_condition(
+                model, dataset, config, torch.device('cpu'), pool_write_factorial=True)
+        np.testing.assert_array_equal(prediction[:, 0], [0, 0, 0, 0, 1])
+        self.assertEqual(coverage['mean_masked_tokens'], 1)
 
 
 class Frame300ShutdownTests(unittest.TestCase):

@@ -13,7 +13,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from feeders.feeder_ntu_frame300 import OccludedFrames
+from feeders.feeder_ntu_frame300 import FRAME_COUNTS, OccludedFrames
 from model.mamba_frame_state import check_standard_scan, isolate_gap, prepare_scan, scan, token_mask
 from tools.autodl_shutdown import check_shutdown_command, digest, request_shutdown
 from tools.run_frame300_baseline import (DEFAULT_OUT, SHUTDOWN, json_write, load_completed_evaluation,
@@ -25,6 +25,7 @@ COUNTS = (0, 30, 50)
 MASK_SEED = 2026
 STATE_RULES = ('standard', 'write_only', 'freeze', 'duration')
 VARIANTS = ('native', 'standard', 'mask_pool', *STATE_RULES[1:])
+FACTORIAL_VARIANTS = ('native', 'standard', 'mask_pool', 'write_only', 'mask_pool_write_only')
 PROBE_START, PROBE_END, POST_GAP = 25, 33, 4
 PROBE_BATCHES = 4
 
@@ -66,7 +67,7 @@ def post_gap_drift(mamba, normalized, clean_inputs, reference, active_people):
     return torch.stack(values)
 
 
-def evaluate_condition(model, dataset, config, device):
+def evaluate_condition(model, dataset, config, device, *, pool_write_factorial=False):
     loader = torch.utils.data.DataLoader(dataset, batch_size=config['test_batch_size'], shuffle=False,
                                          num_workers=config['num_worker'], pin_memory=True)
     mamba = model.temporal_mamba
@@ -77,13 +78,16 @@ def evaluate_condition(model, dataset, config, device):
     recovery = torch.zeros((len(STATE_RULES), POST_GAP), device=device)
     probe_people = torch.zeros((), dtype=torch.long, device=device)
     clean = dataset.count == 0
+    variants = FACTORIAL_VARIANTS if pool_write_factorial else VARIANTS
+    rules = STATE_RULES[:2] if pool_write_factorial else STATE_RULES
+    if clean:
+        rules = rules[:1]
     with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=config['amp']):
         for batch_index, (data, _, indices, frames_missing) in enumerate(loader):
             data = data.to(device, non_blocking=True)
             tokens, people = model.temporal_tokens(data)
             missing = token_mask(frames_missing.to(device, non_blocking=True), tokens.shape[1], people)
             native = model.classify_tokens(tokens + mamba(model.temporal_norm(tokens)), people)
-            rules = STATE_RULES[:1] if clean else STATE_RULES
             with controlled_scan_precision():
                 normalized = model.temporal_norm(tokens.float())
                 inputs = prepare_scan(mamba, normalized)
@@ -91,7 +95,7 @@ def evaluate_condition(model, dataset, config, device):
                 if clean and batch_index == 0:
                     check_standard_scan(mamba, normalized, scanned['standard'])
                     print('  Standard scan matched upstream Mamba with TF32 matmul disabled.', flush=True)
-                if clean and batch_index < PROBE_BATCHES:
+                if clean and not pool_write_factorial and batch_index < PROBE_BATCHES:
                     active = data[:, :3].ne(0).any(dim=(1, 2, 3)).reshape(-1)
                     recovery += post_gap_drift(mamba, normalized, inputs, scanned['standard'], active)
                     probe_people += active.sum()
@@ -99,12 +103,15 @@ def evaluate_condition(model, dataset, config, device):
             residual = tokens + scanned['standard']
             logits = {'native': native, 'standard': model.classify_tokens(residual, people)}
             if clean:
-                logits.update({variant: logits['standard'] for variant in VARIANTS[2:]})
+                logits.update({variant: logits['standard'] for variant in variants[2:]})
             else:
                 logits['mask_pool'] = model.fc(model.drop_out(masked_pool(residual, missing, people)))
                 logits.update({rule: model.classify_tokens(tokens + scanned[rule], people)
-                               for rule in STATE_RULES[1:]})
-            scores = torch.stack([logits[variant] for variant in VARIANTS])
+                               for rule in rules[1:]})
+                if pool_write_factorial:
+                    pooled = masked_pool(tokens + scanned['write_only'], missing, people)
+                    logits['mask_pool_write_only'] = model.fc(model.drop_out(pooled))
+            scores = torch.stack([logits[variant] for variant in variants])
             finite &= torch.isfinite(scores).all()
             predictions.append(scores.argmax(dim=-1).cpu().numpy())
             recorded_indices.append(indices.numpy())
@@ -122,37 +129,50 @@ def evaluate_condition(model, dataset, config, device):
     return np.concatenate(predictions, axis=1), coverage, recovery.cpu().numpy(), probe_people.item()
 
 
+def factorial_effects(count, hits):
+    _, standard, pool, write, combined = 100 * hits.mean(axis=1)
+    return dict(frames=count, standard_top1=standard, mask_pool_top1=pool, write_only_top1=write,
+                combined_top1=combined, combined_vs_pool_pp=combined - pool,
+                combined_vs_write_pp=combined - write, interaction_pp=(combined - pool) - (write - standard))
+
+
 def run(args):
+    factorial = args.pool_write_factorial
+    counts = FRAME_COUNTS if factorial else COUNTS
+    variants = FACTORIAL_VARIANTS if factorial else VARIANTS
     config, receipt, _, checkpoint = load_completed_evaluation(args)
     source_report = args.out / 'results_all_copies'
     source = verify_report(source_report, receipt)
-    if source['mask_policy'] != 'all_copies' or not set(COUNTS).issubset(source['frame_counts']):
-        raise ValueError(f'Expected an all-copies report with 0, 30 and 50 frames in {source_report}')
+    if source['mask_policy'] != 'all_copies' or not set(counts).issubset(source['frame_counts']):
+        raise ValueError(f'Expected an all-copies report with frame counts {counts} in {source_report}')
     model, feeder, device = load_evaluation(config, checkpoint)
     with np.load(source_report / 'windows.npz', allow_pickle=False) as windows:
         np.testing.assert_array_equal(windows['samples'], feeder.sample_name)
-        starts = {count: windows[f'frames_{count}_seed_{MASK_SEED}'] for count in COUNTS}
+        starts = {count: windows[f'frames_{count}_seed_{MASK_SEED}'] for count in counts}
 
     rows, prediction_arrays, coverage_rows, drift_rows = [], {}, [], []
-    calibration = []
-    for count in COUNTS:
+    calibration, effects = [], []
+    for count in counts:
         print(f'Evaluating {count} frames on {len(feeder)} test samples.', flush=True)
         dataset = OccludedFrames(feeder, starts[count], count, mask_all_copies=True, include_missing=True)
-        prediction, coverage, recovery, people = evaluate_condition(model, dataset, config, device)
+        prediction, coverage, recovery, people = evaluate_condition(
+            model, dataset, config, device, pool_write_factorial=factorial)
         prediction_arrays[f'frames_{count}'] = prediction
         coverage_rows.append(dict(frames=count, **coverage))
         hits = prediction == feeder.label[None, :]
-        standard = hits[VARIANTS.index('standard')]
+        standard = hits[variants.index('standard')]
         saved_native = source['scores'][f'frames_{count}']
         reproduced_native = 100 * hits[0].mean()
         calibration.append(dict(frames=count, saved_top1=saved_native, reproduced_top1=reproduced_native))
-        for variant, correct in zip(VARIANTS, hits):
+        for variant, correct in zip(variants, hits):
             rows.append(dict(frames=count, variant=variant, top1=100 * correct.mean(),
                              delta_vs_standard_pp=100 * (correct.mean() - standard.mean()),
                              corrected=int((correct & ~standard).sum()), lost=int((~correct & standard).sum())))
             print(f'  {variant}: {rows[-1]["top1"]:.3f}%', flush=True)
         print(f'  Native minus saved baseline: {reproduced_native - saved_native:+.3f} pp.', flush=True)
-        if count == 0:
+        if factorial:
+            effects.append(factorial_effects(count, hits))
+        elif count == 0:
             if not people or not np.isfinite(recovery).all():
                 raise RuntimeError('The controlled token-gap probe produced no finite observations.')
             for rule, offsets in zip(STATE_RULES, recovery / people):
@@ -164,18 +184,19 @@ def run(args):
         temp = Path(temp)
         write_csv(temp / 'top1.csv', rows)
         write_csv(temp / 'mask_coverage.csv', coverage_rows)
-        write_csv(temp / 'post_gap_drift.csv', drift_rows)
+        analysis_file = 'factorial.csv' if factorial else 'post_gap_drift.csv'
+        write_csv(temp / analysis_file, effects if factorial else drift_rows)
         np.savez_compressed(temp / 'predictions.npz', samples=feeder.sample_name, labels=feeder.label,
-                            variants=VARIANTS, **prediction_arrays)
-        files = ('top1.csv', 'mask_coverage.csv', 'post_gap_drift.csv', 'predictions.npz')
+                            variants=variants, **prediction_arrays)
+        files = ('top1.csv', 'mask_coverage.csv', analysis_file, 'predictions.npz')
+        probe = {} if factorial else dict(probe_interval=[PROBE_START, PROBE_END], probe_batches=PROBE_BATCHES)
         json_write(temp / 'metadata.json', dict(checkpoint=str(checkpoint),
                    checkpoint_sha256=receipt['checkpoint_sha256'], data_sha256=receipt['data_sha256'],
                    launch_config_sha256=receipt['launch_config_sha256'], native_calibration=calibration,
                    scan_precision='fp32_no_tf32_matmul',
                    torch_version=str(torch.__version__), gpu=torch.cuda.get_device_name(device),
-                   windows_sha256=source['artifacts']['windows.npz'], frames=COUNTS, mask_seed=MASK_SEED,
-                   probe_interval=[PROBE_START, PROBE_END], probe_batches=PROBE_BATCHES,
-                   mask_policy='all_copies', artifacts={name: digest(temp / name) for name in files}))
+                   windows_sha256=source['artifacts']['windows.npz'], frames=counts, mask_seed=MASK_SEED,
+                   mask_policy='all_copies', artifacts={name: digest(temp / name) for name in files}, **probe))
         temp.rename(args.report)
     print(f'Saved verified input provenance and results in {args.report}', flush=True)
 
@@ -187,13 +208,16 @@ def main():
     parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--batch-size', type=int)
+    parser.add_argument('--pool-write-factorial', action='store_true',
+                        help='Compare masked pooling and write suppression separately and together at all frame counts')
     parser.add_argument('--shutdown', action='store_true', help='Request AutoDL shutdown after saving all results')
     args = parser.parse_args()
     if args.device < 0 or (args.batch_size is not None and args.batch_size < 1):
         parser.error('Device must be nonnegative and batch size must be positive.')
     args.out = args.out.resolve(strict=True)
     args.data = args.data.resolve(strict=True)
-    args.report = (args.report or args.out / 'results_state_ablation').resolve()
+    report_name = 'results_pool_write_factorial' if args.pool_write_factorial else 'results_state_ablation'
+    args.report = (args.report or args.out / report_name).resolve()
     if args.report.exists():
         parser.error(f'Output already exists: {args.report}. Use --report for another evaluation.')
     args.report.parent.mkdir(parents=True, exist_ok=True)
