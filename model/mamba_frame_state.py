@@ -60,7 +60,7 @@ def prepare_scan(mamba, tokens):
     return ScanInputs(current, step_logits, write, read, gate)
 
 
-def scan(mamba, inputs, missing, rule, *, write_weight=None):
+def scan(mamba, inputs, missing, rule, *, write_weight=None, delta_weight=None):
     from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
 
     current, step_logits, write, read, gate = inputs
@@ -82,6 +82,13 @@ def scan(mamba, inputs, missing, rule, *, write_weight=None):
             raise ValueError(f'Unknown state update rule: {rule}')
     if write_weight is not None:
         write = write * write_weight[:, None, :].to(write.dtype)
+    if delta_weight is not None:
+        weight = delta_weight[:, None, :]
+        step_bias = bias[None, :, None]
+        step = weight * F.softplus(step_logits + step_bias)
+        # Invert softplus to apply the scale to the effective step in the kernel.
+        scaled_logits = step + torch.log(-torch.expm1(-step)) - step_bias
+        step_logits = torch.where(weight == 1, step_logits, scaled_logits)
     output = selective_scan_fn(
         current, step_logits, -mamba.A_log.float().exp(),
         write, read, D=mamba.D.float(), z=gate,

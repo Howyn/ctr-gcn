@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from feeders.feeder_ntu_frame300 import FRAME_COUNTS, Feeder, OccludedFrames, frame_features, window_starts
+from model.mamba_frame_state import ScanInputs
 from tools import run_frame300_baseline as baseline
 from tools import run_frame300_state_ablation as ablation
 
@@ -128,6 +129,10 @@ class Frame300AblationTests(unittest.TestCase):
         self.check_report('visibility', [[0, 1]] * 4 + [[0, 0], [0, 1], [0, 0]], 'visibility_write.csv',
                           '50,50.0,50.0,50.0,100.0,50.0,100.0,50.0,0.0,1,0', seed=2027)
 
+    def test_visibility_delta_reports_classification_and_gap_probe(self):
+        self.check_report('visibility_delta', [[0, 1]] * 6 + [[0, 0], [0, 1], [0, 0]], 'visibility_delta.csv',
+                          '50,50.0,50.0,50.0,50.0,50.0,100.0,50.0,50.0,1,0,50.0,100.0,-50.0,0.0')
+
     def check_report(self, experiment, predictions, report_name, expected_row, *, seed=2026):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
@@ -146,7 +151,8 @@ class Frame300AblationTests(unittest.TestCase):
                             artifacts={'windows.npz': baseline.digest(source / 'windows.npz')},
                             scores={f'frames_{count}': 50.0 for count in counts})
             predictions = np.array(predictions)
-            recovery = np.zeros((len(ablation.STATE_RULES), ablation.POST_GAP))
+            probe_rules = ablation.DELTA_PROBE_RULES if experiment == 'visibility_delta' else ablation.STATE_RULES
+            recovery = np.zeros((len(probe_rules), ablation.POST_GAP))
             with patch.object(ablation, 'load_completed_evaluation', return_value=({}, receipt, {}, 'runs.pt')), \
                     patch.object(ablation, 'verify_report', return_value=metadata), \
                     patch.object(ablation, 'load_evaluation', return_value=(None, feeder, None)), \
@@ -168,6 +174,26 @@ class Frame300AblationTests(unittest.TestCase):
             self.assertEqual(report_metadata['mask_seed'], seed)
             calibration_counts = [item['frames'] for item in report_metadata['native_calibration']]
             self.assertEqual(calibration_counts, list(counts) if seed == 2026 else [0])
+            if experiment == 'visibility_delta':
+                rows = (args.report / 'post_gap_drift.csv').read_text(encoding='utf-8')
+                self.assertIn('observed_freeze_soft_write,4,2,0.0', rows)
+
+    def test_observed_gap_probe_keeps_scan_inputs_fixed_after_the_partial_boundary(self):
+        length = ablation.PROBE_END + ablation.POST_GAP
+        values = torch.ones(1, 1, length)
+        clean = ScanInputs(*(values for _ in range(5)))
+        damaged = ScanInputs(*(2 * values for _ in range(5)))
+        fraction = torch.full((1, length), 0.25)
+        model = SimpleNamespace(temporal_mamba=None, temporal_norm=torch.nn.Identity())
+        with patch.object(ablation, 'prepare_scan', return_value=damaged), \
+                patch.object(ablation, 'scan', return_value=values.transpose(1, 2)) as scan:
+            ablation.observed_gap_drift(model, clean, values.transpose(1, 2), fraction,
+                                       values.transpose(1, 2), torch.tensor([True]))
+        _, isolated, _, _ = scan.call_args_list[0].args
+        torch.testing.assert_close(isolated.current[..., ablation.PROBE_END:], values[..., ablation.PROBE_END:])
+        scaled = scan.call_args_list[3].kwargs['delta_weight']
+        self.assertEqual(scaled[0, ablation.PROBE_START].item(), 0.25)
+        self.assertTrue((scaled[:, ablation.PROBE_END:] == 1).all())
 
     def test_combination_pools_the_write_suppressed_residual(self):
         class SyntheticGap(list):

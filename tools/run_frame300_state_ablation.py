@@ -27,13 +27,18 @@ MASK_SEED = MASK_SEEDS[0]
 STATE_RULES = ('standard', 'write_only', 'freeze', 'duration')
 VARIANTS = ('native', 'standard', 'mask_pool', *STATE_RULES[1:])
 FACTORIAL_VARIANTS = ('native', 'standard', 'mask_pool', 'write_only', 'mask_pool_write_only')
+OBSERVED_WRITE_RULES = ('observed_hard_write', 'observed_soft_write')
 VISIBILITY_VARIANTS = ('native', 'standard', 'mask_pool', 'write_only',
-                       'observed_pool', 'observed_hard_write', 'observed_soft_write')
-EXPERIMENT_VARIANTS = {'state': VARIANTS, 'factorial': FACTORIAL_VARIANTS, 'visibility': VISIBILITY_VARIANTS}
+                       'observed_pool', *OBSERVED_WRITE_RULES)
+DELTA_RULES = ('observed_delta_only', 'observed_freeze_soft_write')
+DELTA_PROBE_RULES = ('standard', *OBSERVED_WRITE_RULES, *DELTA_RULES)
+EXPERIMENT_VARIANTS = {'state': VARIANTS, 'factorial': FACTORIAL_VARIANTS, 'visibility': VISIBILITY_VARIANTS,
+                       'visibility_delta': (*VISIBILITY_VARIANTS, *DELTA_RULES)}
 REPORT_NAMES = {'state': 'results_state_ablation', 'factorial': 'results_pool_write_factorial',
-                'visibility': 'results_visibility_write'}
+                'visibility': 'results_visibility_write', 'visibility_delta': 'results_visibility_delta'}
 PROBE_START, PROBE_END, POST_GAP = 25, 33, 4
 PROBE_BATCHES = 4
+PROBE_FRAME_START, PROBE_FRAME_END = 4 * PROBE_START + 1, 4 * PROBE_END - 1
 
 
 @contextmanager
@@ -73,6 +78,33 @@ def post_gap_drift(mamba, normalized, clean_inputs, reference, active_people):
     return torch.stack(values)
 
 
+def scan_observed_writes(mamba, inputs, fraction, *, adjust_delta):
+    missing = fraction == 0
+    outputs = {
+        'observed_hard_write': scan(mamba, inputs, missing, 'write_only'),
+        'observed_soft_write': scan(mamba, inputs, None, 'standard', write_weight=fraction),
+    }
+    if adjust_delta:
+        outputs['observed_delta_only'] = scan(mamba, inputs, None, 'standard', delta_weight=fraction)
+        outputs['observed_freeze_soft_write'] = scan(mamba, inputs, missing, 'freeze', write_weight=fraction)
+    return outputs
+
+
+def observed_gap_drift(model, clean_inputs, gap_tokens, fraction, reference, active_people):
+    """Hold scan inputs fixed outside the gap so drift measures persistence through the recurrence."""
+    mamba = model.temporal_mamba
+    inside = torch.zeros_like(fraction, dtype=torch.bool)
+    inside[:, PROBE_START:PROBE_END] = True
+    damaged = prepare_scan(mamba, model.temporal_norm(gap_tokens.float()))
+    isolated = isolate_gap(clean_inputs, damaged, inside)
+    outputs = {'standard': scan(mamba, isolated, None, 'standard')}
+    outputs.update(scan_observed_writes(mamba, isolated, fraction.masked_fill(~inside, 1), adjust_delta=True))
+    after_gap = slice(PROBE_END, PROBE_END + POST_GAP)
+    values = [(outputs[rule][:, after_gap] - reference[:, after_gap]).square().mean(dim=-1).sqrt()
+              for rule in DELTA_PROBE_RULES]
+    return torch.stack([rms[active_people].sum(dim=0) for rms in values])
+
+
 def evaluate_condition(model, dataset, config, device, *, experiment='state'):
     loader = torch.utils.data.DataLoader(dataset, batch_size=config['test_batch_size'], shuffle=False,
                                          num_workers=config['num_worker'], pin_memory=True)
@@ -82,7 +114,10 @@ def evaluate_condition(model, dataset, config, device, *, experiment='state'):
     marked_tokens = torch.zeros((), dtype=torch.long, device=device)
     fully_masked = torch.zeros((), dtype=torch.long, device=device)
     partial_tokens = torch.zeros((), dtype=torch.long, device=device)
-    recovery = torch.zeros((len(STATE_RULES), POST_GAP), device=device)
+    adjust_delta = experiment == 'visibility_delta'
+    observed = experiment == 'visibility' or adjust_delta
+    recovery_rules = DELTA_PROBE_RULES if adjust_delta else STATE_RULES
+    recovery = torch.zeros((len(recovery_rules), POST_GAP), device=device)
     probe_people = torch.zeros((), dtype=torch.long, device=device)
     clean = dataset.count == 0
     variants = EXPERIMENT_VARIANTS[experiment]
@@ -95,6 +130,14 @@ def evaluate_condition(model, dataset, config, device, *, experiment='state'):
             tokens, people = model.temporal_tokens(data)
             missing = token_mask(frames_missing.to(device, non_blocking=True), tokens.shape[1], people)
             native = model.classify_tokens(tokens + mamba(model.temporal_norm(tokens)), people)
+            probe_delta = adjust_delta and clean and batch_index < PROBE_BATCHES
+            if probe_delta:
+                gap_data = data.clone()
+                # Positions, relative coordinates, and the motion steps incident to the gap.
+                gap_data[:, :, PROBE_FRAME_START:PROBE_FRAME_END] = 0
+                gap_data[:, 6:, PROBE_FRAME_START - 1] = 0
+                gap_tokens, _ = model.temporal_tokens(gap_data)
+                gap_fraction = token_observation_fraction(gap_data[:, :3], gap_tokens.shape[1])
             with controlled_scan_precision():
                 normalized = model.temporal_norm(tokens.float())
                 inputs = prepare_scan(mamba, normalized)
@@ -106,11 +149,15 @@ def evaluate_condition(model, dataset, config, device, *, experiment='state'):
                     active = data[:, :3].ne(0).any(dim=(1, 2, 3)).reshape(-1)
                     recovery += post_gap_drift(mamba, normalized, inputs, scanned['standard'], active)
                     probe_people += active.sum()
-                if experiment == 'visibility':
+                if probe_delta:
+                    active = data[:, :3].ne(0).any(dim=(1, 2, 3)).reshape(-1)
+                    recovery += observed_gap_drift(
+                        model, inputs, gap_tokens, gap_fraction, scanned['standard'], active)
+                    probe_people += active.sum()
+                if observed:
                     fraction = token_observation_fraction(data[:, :3], tokens.shape[1])
                     observed_missing = fraction == 0
-                    scanned['observed_hard_write'] = scan(mamba, inputs, observed_missing, 'write_only')
-                    scanned['observed_soft_write'] = scan(mamba, inputs, None, 'standard', write_weight=fraction)
+                    observed_outputs = scan_observed_writes(mamba, inputs, fraction, adjust_delta=adjust_delta)
                     partial_tokens += ((fraction > 0) & (fraction < 1)).sum()
 
             residual = tokens + scanned['standard']
@@ -124,11 +171,11 @@ def evaluate_condition(model, dataset, config, device, *, experiment='state'):
                 if experiment == 'factorial':
                     pooled = masked_pool(tokens + scanned['write_only'], missing, people)
                     logits['mask_pool_write_only'] = model.fc(model.drop_out(pooled))
-            if experiment == 'visibility':
+            if observed:
                 pooled = masked_pool(residual, observed_missing, people)
                 logits['observed_pool'] = model.fc(model.drop_out(pooled))
-                for variant in ('observed_hard_write', 'observed_soft_write'):
-                    logits[variant] = model.classify_tokens(tokens + scanned[variant], people)
+                logits.update({variant: model.classify_tokens(tokens + output, people)
+                               for variant, output in observed_outputs.items()})
             scores = torch.stack([logits[variant] for variant in variants])
             finite &= torch.isfinite(scores).all()
             predictions.append(scores.argmax(dim=-1).cpu().numpy())
@@ -144,7 +191,7 @@ def evaluate_condition(model, dataset, config, device, *, experiment='state'):
     np.testing.assert_array_equal(np.concatenate(recorded_indices), np.arange(len(dataset)))
     coverage = dict(mean_masked_tokens=marked_tokens.item() / len(dataset),
                     samples_with_every_token_masked=fully_masked.item())
-    if experiment == 'visibility':
+    if observed:
         coverage['mean_partial_person_tokens_per_clip'] = partial_tokens.item() / len(dataset)
     return np.concatenate(predictions, axis=1), coverage, recovery.cpu().numpy(), probe_people.item()
 
@@ -169,6 +216,7 @@ def visibility_effects(count, hits):
 
 def run(args):
     experiment = args.experiment
+    adjust_delta = experiment == 'visibility_delta'
     seed = args.mask_seed
     counts = FRAME_COUNTS if experiment == 'factorial' else COUNTS
     variants = EXPERIMENT_VARIANTS[experiment]
@@ -210,10 +258,19 @@ def run(args):
             effects.append(factorial_effects(count, hits))
         elif experiment == 'visibility':
             effects.append(visibility_effects(count, hits))
-        elif count == 0:
+        elif adjust_delta:
+            visibility_hits = hits[:len(VISIBILITY_VARIANTS)]
+            effect = visibility_effects(count, visibility_hits)
+            delta, freeze = 100 * hits[-2:].mean(axis=1)
+            soft = effect['observed_soft_write_top1']
+            effect.update(observed_delta_only_top1=delta, observed_freeze_soft_write_top1=freeze,
+                          delta_vs_soft_pp=delta - soft, freeze_soft_vs_soft_pp=freeze - soft)
+            effects.append(effect)
+        if count == 0 and (experiment == 'state' or adjust_delta):
             if not people or not np.isfinite(recovery).all():
                 raise RuntimeError('The controlled token-gap probe produced no finite observations.')
-            for rule, offsets in zip(STATE_RULES, recovery / people):
+            probe_rules = DELTA_PROBE_RULES if adjust_delta else STATE_RULES
+            for rule, offsets in zip(probe_rules, recovery / people):
                 for offset, rms in enumerate(offsets, 1):
                     drift_rows.append(dict(variant=rule, offset_after_gap=offset, active_people=people,
                                            mean_rms_to_clean=float(rms)))
@@ -222,18 +279,26 @@ def run(args):
         temp = Path(temp)
         write_csv(temp / 'top1.csv', rows)
         write_csv(temp / 'mask_coverage.csv', coverage_rows)
-        analysis_file = {'factorial': 'factorial.csv', 'visibility': 'visibility_write.csv',
-                         'state': 'post_gap_drift.csv'}[experiment]
-        write_csv(temp / analysis_file, drift_rows if experiment == 'state' else effects)
+        analysis_files = []
+        if effects:
+            effects_file = {'factorial': 'factorial.csv', 'visibility': 'visibility_write.csv',
+                            'visibility_delta': 'visibility_delta.csv'}[experiment]
+            write_csv(temp / effects_file, effects)
+            analysis_files.append(effects_file)
+        if drift_rows:
+            write_csv(temp / 'post_gap_drift.csv', drift_rows)
+            analysis_files.append('post_gap_drift.csv')
         np.savez_compressed(temp / 'predictions.npz', samples=feeder.sample_name, labels=feeder.label,
                             variants=variants, **prediction_arrays)
         np.savez_compressed(temp / 'windows.npz', samples=feeder.sample_name,
                             **{f'frames_{count}_seed_{seed}': values for count, values in starts.items()})
-        files = ('top1.csv', 'mask_coverage.csv', analysis_file, 'predictions.npz', 'windows.npz')
+        files = ('top1.csv', 'mask_coverage.csv', *analysis_files, 'predictions.npz', 'windows.npz')
         details = {}
-        if experiment == 'state':
+        if experiment == 'state' or adjust_delta:
             details.update(probe_interval=[PROBE_START, PROBE_END], probe_batches=PROBE_BATCHES)
-        if experiment == 'visibility':
+        if adjust_delta:
+            details['probe_frame_interval'] = [PROBE_FRAME_START, PROBE_FRAME_END]
+        if experiment == 'visibility' or adjust_delta:
             details.update(visibility_input='observed_xyz', frames_per_visibility_bin=4,
                            absent_slot_policy='preserve_if_another_actor_is_visible')
         json_write(temp / 'metadata.json', dict(checkpoint=str(checkpoint),
@@ -261,13 +326,15 @@ def main():
                             help='Compare masked pooling and write suppression separately and together at all frame counts')
     experiment.add_argument('--visibility-write', dest='experiment', action='store_const', const='visibility',
                             help='Compare hard and soft write controls estimated from the observed XYZ')
+    experiment.add_argument('--visibility-delta', dest='experiment', action='store_const', const='visibility_delta',
+                            help='Compare observed write, step-size, and freeze controls with a gap recovery probe')
     parser.set_defaults(experiment='state')
     parser.add_argument('--shutdown', action='store_true', help='Request AutoDL shutdown after saving all results')
     args = parser.parse_args()
     if args.device < 0 or (args.batch_size is not None and args.batch_size < 1):
         parser.error('Device must be nonnegative and batch size must be positive.')
-    if args.mask_seed != MASK_SEED and args.experiment != 'visibility':
-        parser.error('New mask seeds require --visibility-write.')
+    if args.mask_seed != MASK_SEED and args.experiment not in ('visibility', 'visibility_delta'):
+        parser.error('New mask seeds require --visibility-write or --visibility-delta.')
     args.out = args.out.resolve(strict=True)
     args.data = args.data.resolve(strict=True)
     report_name = REPORT_NAMES[args.experiment]

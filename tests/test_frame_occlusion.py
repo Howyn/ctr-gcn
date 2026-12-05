@@ -183,11 +183,14 @@ class StateUpdateTests(unittest.TestCase):
         bias = torch.tensor([-1.25])
         mamba = SimpleNamespace(A_log=torch.zeros(1, 1), D=torch.ones(1),
                                 dt_proj=SimpleNamespace(bias=bias), out_proj=torch.nn.Identity())
+        fraction = torch.tensor([[1., 0., 0.25, 1.]])
         with patch.dict(sys.modules, {fake_kernel.__name__: fake_kernel}):
             scan(mamba, inputs, missing, 'freeze')
             scan(mamba, inputs, missing, 'duration')
             scan(mamba, inputs, missing, 'write_only')
-            scan(mamba, inputs, None, 'standard', write_weight=torch.tensor([[1., 0., 0.25, 1.]]))
+            scan(mamba, inputs, None, 'standard', write_weight=fraction)
+            scan(mamba, inputs, None, 'standard', delta_weight=fraction)
+            scan(mamba, inputs, fraction == 0, 'freeze', write_weight=fraction)
         observed = torch.nn.functional.softplus(1 + bias).item()
         torch.testing.assert_close(calls[0][0], torch.tensor([[[observed, 0., 0., observed]]]))
         torch.testing.assert_close(calls[0][1], calls[1][1])
@@ -198,6 +201,10 @@ class StateUpdateTests(unittest.TestCase):
         torch.testing.assert_close(calls[2][0], torch.nn.functional.softplus(inputs.step_logits + bias))
         torch.testing.assert_close(calls[3][0], calls[2][0])
         torch.testing.assert_close(calls[3][1], torch.tensor([[[1., 0., 0.5, 1.]]]))
+        torch.testing.assert_close(calls[4][0], calls[2][0] * fraction[:, None, :])
+        torch.testing.assert_close(calls[4][1], inputs.write)
+        torch.testing.assert_close(calls[5][0], calls[2][0].masked_fill(fraction[:, None, :] == 0, 0))
+        torch.testing.assert_close(calls[5][1], calls[3][1])
 
     def test_masked_pool_keeps_person_average_and_falls_back_for_fully_missing_rows(self):
         tokens = torch.tensor([[[2.], [100.], [6.]], [[4.], [200.], [8.]],
