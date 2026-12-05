@@ -11,6 +11,7 @@ import torch
 
 from feeders.feeder_ntu_frame300 import FRAME_COUNTS, Feeder, OccludedFrames, frame_features, window_starts
 from tools import run_frame300_baseline as baseline
+from tools import run_frame300_state_ablation as ablation
 
 
 def skeleton():
@@ -81,6 +82,13 @@ class Frame300FeatureTests(unittest.TestCase):
             self.assertEqual((train[0][1], clean[0][1]), (1, 0))
             audit = OccludedFrames(test, [8], 10, mask_all_copies=True)
             np.testing.assert_array_equal(audit[0][0], frame_features(skeleton(), 8, 10, mask_all_copies=True))
+            with_mask = OccludedFrames(test, [8], 10, mask_all_copies=True, include_missing=True)
+            features, label, index, missing = with_mask[0]
+            np.testing.assert_array_equal(features, audit[0][0])
+            self.assertEqual((label, index), audit[0][1:])
+            np.testing.assert_array_equal(missing, ~np.isin(np.arange(300) % 12, [6, 7]))
+            clean_with_mask = OccludedFrames(test, [0], 0, include_missing=True)
+            self.assertFalse(clean_with_mask[0][3].any())
 
     def test_rotation_only_changes_training_xyz_before_deriving_the_other_channels(self):
         xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
@@ -101,6 +109,42 @@ class Frame300FeatureTests(unittest.TestCase):
             np.testing.assert_array_equal(clean, frame_features(skeleton()))
             with self.assertRaisesRegex(ValueError, 'only available for training'):
                 Feeder(archive, split='test', rotation_radians=0.2)
+
+
+class Frame300AblationTests(unittest.TestCase):
+    def test_reuses_saved_windows_and_writes_paired_predictions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            source = out / 'results_all_copies'
+            source.mkdir()
+            archive = out / 'ntu.npz'
+            xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+            np.savez(archive, x_test=np.repeat(xyz, 2, axis=0), y_test=[[1], [1]])
+            feeder = Feeder(archive, split='test')
+            starts = {f'frames_{count}_seed_2026': [count // 10, count // 5] for count in ablation.COUNTS}
+            np.savez(source / 'windows.npz', samples=feeder.sample_name, **starts)
+            args = SimpleNamespace(out=out, report=out / 'results_state_ablation')
+            receipt = dict(checkpoint_sha256='checkpoint', data_sha256='data', launch_config_sha256='config')
+            metadata = dict(mask_policy='all_copies', frame_counts=ablation.COUNTS,
+                            artifacts={'windows.npz': baseline.digest(source / 'windows.npz')},
+                            scores={f'frames_{count}': 50.0 for count in ablation.COUNTS})
+            predictions = np.array([[0, 1]] * 3 + [[0, 0], [1, 0], [1, 1]])
+            recovery = np.zeros((len(ablation.STATE_RULES), ablation.POST_GAP))
+            with patch.object(ablation, 'load_completed_evaluation', return_value=({}, receipt, {}, 'runs.pt')), \
+                    patch.object(ablation, 'verify_report', return_value=metadata), \
+                    patch.object(ablation, 'load_evaluation', return_value=(None, feeder, None)), \
+                    patch.object(ablation, 'evaluate_condition', return_value=(predictions, {}, recovery, 2)) as score, \
+                    patch.object(torch.cuda, 'get_device_name', return_value='test GPU'):
+                ablation.run(args)
+            for count, call in zip(ablation.COUNTS, score.call_args_list):
+                dataset = call.args[1]
+                self.assertTrue(dataset.mask_all_copies and dataset.include_missing)
+                np.testing.assert_array_equal(dataset.starts, starts[f'frames_{count}_seed_2026'])
+            with np.load(args.report / 'predictions.npz') as saved:
+                np.testing.assert_array_equal(saved['frames_50'], predictions)
+            rows = (args.report / 'top1.csv').read_text(encoding='utf-8')
+            self.assertIn('50,write_only,100.0,50.0,1,0', rows)
+            self.assertIn('50,freeze,50.0,0.0,1,1', rows)
 
 
 class Frame300ShutdownTests(unittest.TestCase):

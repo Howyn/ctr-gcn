@@ -24,6 +24,12 @@ def window_starts(samples, count, seed):
 
 def frame_features(raw, start=0, count=0, *, mask_all_copies=False):
     """Repeat XYZ to 300 frames, mask a window, then derive relative XYZ and motion."""
+    data, _ = features_and_missing(raw, start, count, mask_all_copies=mask_all_copies)
+    return data
+
+
+def features_and_missing(raw, start, count, *, mask_all_copies=False):
+    """Return model features and the synthetic frame mask on the aligned time axis."""
     if count not in FRAME_COUNTS or not 0 <= start <= OCCLUSION_PREFIX - count:
         raise ValueError(f'Invalid frame window: start={start}, count={count}')
 
@@ -36,9 +42,11 @@ def frame_features(raw, start=0, count=0, *, mask_all_copies=False):
     source = np.arange(ALIGNED_FRAMES) % (frames[-1] + 1)
     visible = observed[source]
     if mask_all_copies:
-        visible[np.isin(source, source[start:start + count])] = False
+        missing = np.isin(source, source[start:start + count])
     else:
-        visible[start:start + count] = False
+        missing = np.zeros(ALIGNED_FRAMES, dtype=bool)
+        missing[start:start + count] = True
+    visible[missing] = False
 
     features = np.empty((9, ALIGNED_FRAMES, raw.shape[2], raw.shape[3]), dtype=np.float32)
     xyz, relative, motion = features[:3], features[3:6], features[6:]
@@ -48,7 +56,7 @@ def frame_features(raw, start=0, count=0, *, mask_all_copies=False):
     motion[:, :-1] = xyz[:, 1:] - xyz[:, :-1]
     motion[:, :-1] *= (visible[1:] & visible[:-1])[:, None, :]
     motion[:, -1] = 0
-    return features
+    return features, missing
 
 
 class Feeder(JointFeeder):
@@ -63,24 +71,26 @@ class Feeder(JointFeeder):
     def __getitem__(self, index):
         return self.window_sample(index, 0, 0)
 
-    def window_sample(self, index, start, count, *, mask_all_copies=False):
+    def window_sample(self, index, start, count, *, mask_all_copies=False, include_missing=False):
         raw = self.raw_sample(index)
         if self.rotation_radians:
             raw = random_rot(raw.astype(np.float32, copy=False), theta=self.rotation_radians).numpy()
-        data = frame_features(raw, start, count, mask_all_copies=mask_all_copies)
-        return data, self.label[index], index
+        data, missing = features_and_missing(raw, start, count, mask_all_copies=mask_all_copies)
+        sample = (data, self.label[index], index)
+        return (*sample, missing) if include_missing else sample
 
 
 class OccludedFrames(Dataset):
-    def __init__(self, feeder, starts, count, *, mask_all_copies=False):
+    def __init__(self, feeder, starts, count, *, mask_all_copies=False, include_missing=False):
         self.feeder = feeder
         self.starts = starts
         self.count = count
         self.mask_all_copies = mask_all_copies
+        self.include_missing = include_missing
 
     def __len__(self):
         return len(self.feeder)
 
     def __getitem__(self, index):
         return self.feeder.window_sample(index, self.starts[index], self.count,
-                                         mask_all_copies=self.mask_all_copies)
+                                         mask_all_copies=self.mask_all_copies, include_missing=self.include_missing)

@@ -18,6 +18,7 @@ from model.mamba_frame_state import ScanInputs, check_standard_scan, isolate_gap
 from model.st_gcn_joint import Model
 from tools import run_frame_occlusion
 from tools.run_frame_occlusion import summarize
+from tools.run_frame300_state_ablation import masked_pool
 
 
 class FrameProtocolTests(unittest.TestCase):
@@ -113,12 +114,16 @@ class HistoricalRunTests(unittest.TestCase):
 
 
 class StateUpdateTests(unittest.TestCase):
-    def test_freeze_and_duration_change_only_the_masked_recurrence(self):
+    def test_write_only_freeze_and_duration_change_only_the_masked_recurrence(self):
         fake_kernel = ModuleType('mamba_ssm.ops.selective_scan_interface')
         calls = []
 
         def record(current, delta, transition, write, read, **kwargs):
             self.assertTrue(kwargs['delta_softplus'])
+            torch.testing.assert_close(current, inputs.current)
+            torch.testing.assert_close(read, inputs.read)
+            torch.testing.assert_close(kwargs['z'], inputs.gate)
+            torch.testing.assert_close(kwargs['D'], mamba.D)
             effective_step = torch.nn.functional.softplus(delta + kwargs['delta_bias'][None, :, None])
             calls.append((effective_step, write))
             return current
@@ -135,12 +140,21 @@ class StateUpdateTests(unittest.TestCase):
         with patch.dict(sys.modules, {fake_kernel.__name__: fake_kernel}):
             scan(mamba, inputs, missing, 'freeze')
             scan(mamba, inputs, missing, 'duration')
+            scan(mamba, inputs, missing, 'write_only')
         observed = torch.nn.functional.softplus(1 + bias).item()
         torch.testing.assert_close(calls[0][0], torch.tensor([[[observed, 0., 0., observed]]]))
         torch.testing.assert_close(calls[0][1], calls[1][1])
         torch.testing.assert_close(calls[1][1], torch.tensor([[[1., 0., 0., 1.]]]))
         step = torch.nn.functional.softplus(bias).item() / 16
         torch.testing.assert_close(calls[1][0], torch.tensor([[[observed, step, 3 * step, observed]]]))
+        torch.testing.assert_close(calls[2][1], calls[0][1])
+        torch.testing.assert_close(calls[2][0], torch.nn.functional.softplus(inputs.step_logits + bias))
+
+    def test_masked_pool_keeps_person_average_and_falls_back_for_fully_missing_rows(self):
+        tokens = torch.tensor([[[2.], [100.], [6.]], [[4.], [200.], [8.]],
+                               [[1.], [2.], [3.]], [[4.], [5.], [6.]]])
+        missing = torch.tensor([[False, True, False]] * 2 + [[True, True, True]] * 2)
+        torch.testing.assert_close(masked_pool(tokens, missing, people=2), torch.tensor([[5.], [3.5]]))
 
     def test_standard_scan_check_uses_native_unfused_forward_and_rejects_disagreement(self):
         class MambaReference:

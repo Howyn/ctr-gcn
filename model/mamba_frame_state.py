@@ -59,7 +59,7 @@ def scan(mamba, inputs, missing, rule):
             # Invert softplus for the gap so the kernel still handles observed tokens normally.
             gap_logits = elapsed_step + torch.log(-torch.expm1(-elapsed_step)) - bias[None, :, None]
             step_logits = torch.where(missing, gap_logits, step_logits)
-        else:
+        elif rule != 'write_only':
             raise ValueError(f'Unknown state update rule: {rule}')
     output = selective_scan_fn(
         current.contiguous(), step_logits.contiguous(), -mamba.A_log.float().exp(),
