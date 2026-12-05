@@ -27,6 +27,8 @@ def read_config(args):
 
     config = yaml.safe_load(CONFIG.read_text(encoding='utf-8'))
     config.update(work_dir=str(args.out / 'train'), device=[args.device])
+    if args.one_hour:
+        config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
     if args.batch_size is not None:
         config.update(batch_size=args.batch_size, test_batch_size=args.batch_size)
     for split in SPLIT_SIZES:
@@ -90,7 +92,7 @@ def json_write(path, content):
         temporary.unlink(missing_ok=True)
 
 
-def train(config, data_sha256, revision):
+def train(config, data_sha256, revision, *, one_hour):
     import yaml
 
     work = Path(config['work_dir'])
@@ -110,9 +112,11 @@ def train(config, data_sha256, revision):
         # A failed CUDA probe leaves the training directory available for a retry.
         subprocess.run([sys.executable, str(ROOT / 'main.py'), '--help'], cwd=ROOT,
                        stdout=subprocess.DEVNULL, check=True)
-        subprocess.run([sys.executable, '-u', str(Path(__file__).resolve()), '--smoke-only',
-                        '--device', str(config['device'][0]), '--batch-size', str(config['batch_size'])],
-                       cwd=ROOT, check=True)
+        probe = [sys.executable, '-u', str(Path(__file__).resolve()), '--smoke-only',
+                 '--device', str(config['device'][0]), '--batch-size', str(config['batch_size'])]
+        if one_hour:
+            probe.append('--one-hour')
+        subprocess.run(probe, cwd=ROOT, check=True)
         work.mkdir()
         snapshot.write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
         training_log = work / 'training_console.log'
@@ -137,7 +141,7 @@ def train(config, data_sha256, revision):
     return receipt
 
 
-def evaluate(config, receipt, report):
+def evaluate(config, receipt, report, *, one_hour):
     import numpy as np
     import torch
 
@@ -156,9 +160,10 @@ def evaluate(config, receipt, report):
     if len(feeder) != SPLIT_SIZES['test']:
         raise ValueError('Expected the complete NTU60 X-Sub test split.')
 
+    mask_seeds = MASK_SEEDS[:1] if one_hour else MASK_SEEDS
     windows, rows = {}, []
     for count in FRAME_COUNTS:
-        for seed in (MASK_SEEDS if count else (MASK_SEEDS[0],)):
+        for seed in (mask_seeds if count else mask_seeds[:1]):
             starts = window_starts(len(feeder), count, seed)
             windows[f'frames_{count}_seed_{seed}'] = starts
             loader = torch.utils.data.DataLoader(OccludedFrames(feeder, starts, count),
@@ -190,7 +195,7 @@ def evaluate(config, receipt, report):
         artifacts = {name: digest(temporary / name) for name in ('per_mask.csv', 'summary.csv', 'windows.npz')}
         json_write(temporary / 'baseline.json', dict(receipt, scores=run_rows[0], artifacts=artifacts,
                    aligned_frames=ALIGNED_FRAMES, occlusion_prefix=OCCLUSION_PREFIX, frame_counts=FRAME_COUNTS,
-                   mask_seeds=MASK_SEEDS, split='NTU60 X-Sub test', samples=len(feeder),
+                   mask_seeds=mask_seeds, split='NTU60 X-Sub test', samples=len(feeder),
                    gpu=torch.cuda.get_device_name(device), torch_version=str(torch.__version__)))
         temporary.rename(report)
 
@@ -210,10 +215,10 @@ def run(args):
         check_shutdown_command(SHUTDOWN)
     check_archive(args.data)
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    receipt = train(config, digest(args.data), revision)
+    receipt = train(config, digest(args.data), revision, one_hour=args.one_hour)
     report = args.out / 'results'
     if not report.exists():
-        evaluate(config, receipt, report)
+        evaluate(config, receipt, report, one_hour=args.one_hour)
     verify_report(report, receipt)
     print(f'Baseline fixed: {report / "baseline.json"}', flush=True)
     if args.shutdown:
@@ -225,9 +230,11 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
-    parser.add_argument('--out', type=Path, default=DEFAULT_OUT)
+    parser.add_argument('--out', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--batch-size', type=int, help='Override the training and evaluation batch size')
+    parser.add_argument('--one-hour', action='store_true',
+                        help='Train for 7 epochs and use one fixed mask seed per occlusion length')
     parser.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
     parser.add_argument('--shutdown', action='store_true', help='Power off only after verifying saved results')
     args = parser.parse_args()
@@ -235,6 +242,8 @@ def main():
         parser.error('Run this experiment in the Linux CUDA environment.')
     if args.device < 0 or (args.batch_size is not None and args.batch_size < 1):
         parser.error('Device must be nonnegative and batch size must be positive.')
+    if args.out is None:
+        args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_1h') if args.one_hour else DEFAULT_OUT
     if args.smoke_only:
         smoke(read_config(args))
         return

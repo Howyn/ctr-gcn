@@ -87,7 +87,7 @@ class Frame300ShutdownTests(unittest.TestCase):
     def test_shutdown_runs_only_after_training_and_report_verification(self):
         for failing_stage in ('train', 'evaluate', 'verify_report', None):
             with self.subTest(failing_stage=failing_stage), tempfile.TemporaryDirectory() as directory:
-                args = SimpleNamespace(data=Path('data.npz'), out=Path(directory), shutdown=True)
+                args = SimpleNamespace(data=Path('data.npz'), out=Path(directory), shutdown=True, one_hour=True)
                 with patch.multiple(baseline, **{name: DEFAULT for name in (
                         'read_config', 'check_shutdown_command', 'check_archive', 'digest', 'train',
                         'evaluate', 'verify_report', 'request_shutdown')}) as stages, \
@@ -95,6 +95,9 @@ class Frame300ShutdownTests(unittest.TestCase):
                         patch.object(baseline.os, 'sync', create=True):
                     if failing_stage is None:
                         baseline.run(args)
+                        stages['train'].assert_called_once()
+                        self.assertTrue(stages['train'].call_args.kwargs['one_hour'])
+                        self.assertTrue(stages['evaluate'].call_args.kwargs['one_hour'])
                         stages['verify_report'].assert_called_once()
                         stages['request_shutdown'].assert_called_once_with(baseline.SHUTDOWN)
                     else:
@@ -102,3 +105,16 @@ class Frame300ShutdownTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, failing_stage):
                             baseline.run(args)
                         stages['request_shutdown'].assert_not_called()
+
+
+class Frame300BudgetTests(unittest.TestCase):
+    def test_one_hour_changes_the_epoch_schedule_only(self):
+        args = SimpleNamespace(out=Path('baseline'), data=Path('NTU60_CS.npz'),
+                               device=0, batch_size=None, one_hour=False)
+        standard = baseline.read_config(args)
+        args.one_hour = True
+        short = baseline.read_config(args)
+        self.assertEqual(short, dict(standard, num_epoch=7, warm_up_epoch=1, step=[4, 6]))
+        self.assertEqual(standard['num_epoch'], 65)
+        self.assertEqual(short['model_args']['in_channels'], 9)
+        self.assertTrue(short['train_final_only'])

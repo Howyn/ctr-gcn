@@ -248,6 +248,14 @@ the completed checkpoint available. Rerun the same command with the same
 checkout and arguments to retry evaluation. An interrupted training run has
 no complete checkpoint to reuse. Use a new `--out` for a fresh run.
 
+For a shorter, fixed-budget baseline, pass `--one-hour` and omit `--out` to
+use `work_dir/ntu60/xsub/ctrgcn_mamba_frame300_1h`. This preset trains for
+7 epochs with one warm-up epoch and LR milestones at 4 and 6. Evaluation
+keeps all six frame counts and uses one fixed mask seed (2026) per nonzero
+count, for six test passes total. The final checkpoint is `train/runs-7-*.pt`.
+Use the same training budget and windows for paired comparisons with this
+baseline. Total runtime depends on measured throughput and evaluation speed.
+
 ### NTU60 Joint continuous-frame occlusion study
 
 Use the existing AutoDL PyTorch/Mamba environment and `data/ntu/NTU60_CS.npz`.
