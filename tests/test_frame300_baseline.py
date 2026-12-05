@@ -198,15 +198,17 @@ class Frame300BudgetTests(unittest.TestCase):
         self.assertEqual(short['model_args']['in_channels'], 9)
         self.assertTrue(short['train_final_only'])
 
-    def test_clean12_preserves_input_and_uses_a_fresh_training_schedule(self):
+    def test_clean_presets_preserve_input_and_use_fresh_training_schedules(self):
         args = SimpleNamespace(out=Path('baseline'), data=Path('NTU60_CS.npz'),
                                device=0, batch_size=None, preset='standard')
         standard = baseline.read_config(args)
-        args.preset = 'clean-12'
-        clean = baseline.read_config(args)
-        self.assertEqual(clean, dict(standard, num_epoch=12, warm_up_epoch=1, step=[7, 10]))
-        self.assertTrue(clean['train_final_only'])
-        self.assertFalse(clean.get('weights'))
+        for epochs, steps in ((12, [7, 10]), (18, [10, 15])):
+            with self.subTest(epochs=epochs):
+                args.preset = f'clean-{epochs}'
+                clean = baseline.read_config(args)
+                self.assertEqual(clean, dict(standard, num_epoch=epochs, warm_up_epoch=1, step=steps))
+                self.assertTrue(clean['train_final_only'])
+                self.assertFalse(clean.get('weights'))
 
     def test_continue20_uses_the_verified_epoch12_weights_and_schedule(self):
         import yaml
@@ -240,7 +242,7 @@ class Frame300BudgetTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'inputs differ'):
                     baseline.read_config(args, data_sha256='ntu')
 
-    def test_clean12_only_evaluates_zero_frames_and_writes_a_verified_report(self):
+    def test_clean18_only_evaluates_zero_frames_and_writes_a_verified_report(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
             archive = out / 'ntu.npz'
@@ -248,11 +250,11 @@ class Frame300BudgetTests(unittest.TestCase):
             np.savez(archive, x_test=xyz, y_test=[[1]])
             feeder = Feeder(archive, split='test')
             report = out / 'results'
-            receipt = {'checkpoint': 'runs-12-15024.pt', 'epoch': 12}
+            receipt = {'checkpoint': 'runs-18-22536.pt', 'epoch': 18}
             with patch.object(baseline, 'load_evaluation', return_value=(None, feeder, None)), \
                     patch.object(baseline, 'evaluate_top1', return_value=85.5) as score, \
                     patch('torch.cuda.get_device_name', return_value='test GPU'):
-                baseline.evaluate({'seed': 1}, receipt, report, preset='clean-12')
+                baseline.evaluate({'seed': 1}, receipt, report, preset='clean-18')
             score.assert_called_once()
             self.assertEqual(score.call_args.args[1].count, 0)
             result = baseline.verify_report(report, receipt)

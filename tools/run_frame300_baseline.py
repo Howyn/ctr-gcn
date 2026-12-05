@@ -33,6 +33,8 @@ def read_config(args, *, data_sha256=None):
         config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
     elif args.preset == 'clean-12':
         config.update(num_epoch=12, warm_up_epoch=1, step=[7, 10])
+    elif args.preset == 'clean-18':
+        config.update(num_epoch=18, warm_up_epoch=1, step=[10, 15])
     elif args.preset in ('continue-clean-20', 'rotate-clean-18'):
         if args.out.resolve() == CLEAN12_OUT.resolve():
             raise ValueError('Use a separate --out for the continuation run.')
@@ -218,7 +220,7 @@ def evaluate(config, receipt, report, *, preset):
                                             OccludedFrames, window_starts)
 
     model, feeder, device = load_evaluation(config, receipt['checkpoint'])
-    clean_only = preset in ('clean-12', 'continue-clean-20', 'rotate-clean-18')
+    clean_only = preset in ('clean-12', 'clean-18', 'continue-clean-20', 'rotate-clean-18')
     frame_counts = (0,) if clean_only else FRAME_COUNTS
     mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' else MASK_SEEDS
     windows, rows = {}, []
@@ -353,6 +355,8 @@ def main():
                          help='Train for 7 epochs and use one fixed mask seed per occlusion length')
     presets.add_argument('--clean-12', dest='preset', action='store_const', const='clean-12',
                          help='Train from scratch for 12 epochs and evaluate only clean Top-1')
+    presets.add_argument('--clean-18', dest='preset', action='store_const', const='clean-18',
+                         help='Train from scratch for 18 epochs and evaluate only clean Top-1')
     presets.add_argument('--continue-clean-20', dest='preset', action='store_const', const='continue-clean-20',
                          help='Continue the saved clean-12 model through epoch 20 and evaluate clean Top-1')
     presets.add_argument('--rotate-clean-18', dest='preset', action='store_const', const='rotate-clean-18',
@@ -369,7 +373,7 @@ def main():
     if args.device < 0 or (args.batch_size is not None and args.batch_size < 1):
         parser.error('Device must be nonnegative and batch size must be positive.')
     if args.out is None:
-        suffix = {'standard': '', 'one-hour': '_1h', 'clean-12': '_clean12',
+        suffix = {'standard': '', 'one-hour': '_1h', 'clean-12': '_clean12', 'clean-18': '_clean18',
                   'continue-clean-20': '_clean20_resume', 'rotate-clean-18': '_clean18_rotate'}[args.preset]
         args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + suffix)
     if args.smoke_only:
