@@ -14,7 +14,8 @@ import yaml
 
 from feeders.feeder_ntu import Feeder
 from feeders.frame_occlusion import effective_lengths, make_windows, mask_and_resize
-from model.mamba_frame_state import ScanInputs, check_standard_scan, isolate_gap, prepare_scan, scan, token_mask
+from model.mamba_frame_state import (ScanInputs, check_standard_scan, isolate_gap, prepare_scan, scan, token_mask,
+                                     token_observation_fraction)
 from model.st_gcn_joint import Model
 from tools import run_frame_occlusion
 from tools.run_frame_occlusion import summarize
@@ -114,6 +115,15 @@ class HistoricalRunTests(unittest.TestCase):
 
 
 class StateUpdateTests(unittest.TestCase):
+    def test_observed_fraction_is_per_actor_and_counts_all_missing_clips(self):
+        xyz = torch.zeros(3, 3, 8, 2, 2)
+        xyz[0, 0, :4, 1, 0] = 1
+        xyz[0, 0, 1, 1, 1] = 1
+        xyz[0, 0, 4:7, 1, 1] = 1
+        xyz[1, 0, :2, 1, 0] = 1
+        expected = torch.tensor([[1., 0.], [0.25, 0.75], [0.5, 0.], [1., 1.], [0., 0.], [0., 0.]])
+        torch.testing.assert_close(token_observation_fraction(xyz, 2), expected)
+
     def test_prepare_scan_uses_time_contiguous_upstream_projection_layout(self):
         batch, length, model_dim, inner = 3, 5, 4, 6
         mamba = SimpleNamespace(in_proj=torch.nn.Linear(model_dim, 2 * inner),
@@ -177,6 +187,7 @@ class StateUpdateTests(unittest.TestCase):
             scan(mamba, inputs, missing, 'freeze')
             scan(mamba, inputs, missing, 'duration')
             scan(mamba, inputs, missing, 'write_only')
+            scan(mamba, inputs, None, 'standard', write_weight=torch.tensor([[1., 0., 0.25, 1.]]))
         observed = torch.nn.functional.softplus(1 + bias).item()
         torch.testing.assert_close(calls[0][0], torch.tensor([[[observed, 0., 0., observed]]]))
         torch.testing.assert_close(calls[0][1], calls[1][1])
@@ -185,6 +196,8 @@ class StateUpdateTests(unittest.TestCase):
         torch.testing.assert_close(calls[1][0], torch.tensor([[[observed, step, 3 * step, observed]]]))
         torch.testing.assert_close(calls[2][1], calls[0][1])
         torch.testing.assert_close(calls[2][0], torch.nn.functional.softplus(inputs.step_logits + bias))
+        torch.testing.assert_close(calls[3][0], calls[2][0])
+        torch.testing.assert_close(calls[3][1], torch.tensor([[[1., 0., 0.5, 1.]]]))
 
     def test_masked_pool_keeps_person_average_and_falls_back_for_fully_missing_rows(self):
         tokens = torch.tensor([[[2.], [100.], [6.]], [[4.], [200.], [8.]],

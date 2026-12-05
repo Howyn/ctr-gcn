@@ -22,6 +22,19 @@ def token_mask(frame_missing, tokens, people):
     return frame_missing.reshape(batch, tokens, 4).all(-1).repeat_interleave(people, dim=0)
 
 
+def token_observation_fraction(xyz, tokens):
+    """Measure visible frames per person from the masked XYZ sent to the model."""
+    batch, _, frames, _, people = xyz.shape
+    if frames != 4 * tokens:
+        raise ValueError('Expected four input frames for each Mamba token')
+    visible = xyz.ne(0).any(dim=(1, 3)).transpose(1, 2)
+    tracked = visible.any(dim=2, keepdim=True)
+    # Preserve the original recurrence for unused actor slots if another actor is visible.
+    unused = ~tracked & tracked.any(dim=1, keepdim=True)
+    visible = visible | unused
+    return visible.reshape(batch * people, tokens, 4).float().mean(dim=2)
+
+
 def missing_run_length(missing):
     time = torch.arange(1, missing.shape[-1] + 1, device=missing.device)
     last_observed = torch.where(missing, 0, time).cummax(-1).values
@@ -47,7 +60,7 @@ def prepare_scan(mamba, tokens):
     return ScanInputs(current, step_logits, write, read, gate)
 
 
-def scan(mamba, inputs, missing, rule):
+def scan(mamba, inputs, missing, rule, *, write_weight=None):
     from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
 
     current, step_logits, write, read, gate = inputs
@@ -67,6 +80,8 @@ def scan(mamba, inputs, missing, rule):
             step_logits = torch.where(missing, gap_logits, step_logits)
         elif rule != 'write_only':
             raise ValueError(f'Unknown state update rule: {rule}')
+    if write_weight is not None:
+        write = write * write_weight[:, None, :].to(write.dtype)
     output = selective_scan_fn(
         current, step_logits, -mamba.A_log.float().exp(),
         write, read, D=mamba.D.float(), z=gate,
