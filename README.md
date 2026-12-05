@@ -256,6 +256,13 @@ count, for six test passes total. The final checkpoint is `train/runs-7-*.pt`.
 Use the same training budget and windows for paired comparisons with this
 baseline. Total runtime depends on measured throughput and evaluation speed.
 
+Pass `--clean-12` for a separate 12-epoch run from scratch with a single test
+pass on clean inputs. This keeps the same 300-frame, 9-channel input, uses one
+warm-up epoch with LR milestones at 7 and 10, and fixes the final epoch-12
+checkpoint. The default output is `work_dir/ntu60/xsub/ctrgcn_mamba_frame300_clean12`.
+Use `--shutdown` to power off after verification. The `frames_0` column in
+`results/summary.csv` is the clean test Top-1.
+
 ### NTU60 Joint continuous-frame occlusion study
 
 Use the existing AutoDL PyTorch/Mamba environment and `data/ntu/NTU60_CS.npz`.

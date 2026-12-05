@@ -28,8 +28,10 @@ def read_config(args):
 
     config = yaml.safe_load(CONFIG.read_text(encoding='utf-8'))
     config.update(work_dir=str(args.out / 'train'), device=[args.device])
-    if args.one_hour:
+    if args.preset == 'one-hour':
         config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
+    elif args.preset == 'clean-12':
+        config.update(num_epoch=12, warm_up_epoch=1, step=[7, 10])
     if args.batch_size is not None:
         config.update(batch_size=args.batch_size, test_batch_size=args.batch_size)
     for split in SPLIT_SIZES:
@@ -93,7 +95,7 @@ def json_write(path, content):
         temporary.unlink(missing_ok=True)
 
 
-def train(config, data_sha256, revision, *, one_hour):
+def train(config, data_sha256, revision, *, preset):
     import yaml
 
     work = Path(config['work_dir'])
@@ -115,8 +117,8 @@ def train(config, data_sha256, revision, *, one_hour):
                        stdout=subprocess.DEVNULL, check=True)
         probe = [sys.executable, '-u', str(Path(__file__).resolve()), '--smoke-only',
                  '--device', str(config['device'][0]), '--batch-size', str(config['batch_size'])]
-        if one_hour:
-            probe.append('--one-hour')
+        if preset != 'standard':
+            probe.append(f'--{preset}')
         subprocess.run(probe, cwd=ROOT, check=True)
         work.mkdir()
         snapshot.write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
@@ -181,7 +183,7 @@ def evaluate_top1(model, dataset, config, device):
     return 100 * hits.item() / total
 
 
-def evaluate(config, receipt, report, *, one_hour):
+def evaluate(config, receipt, report, *, preset):
     import numpy as np
     import torch
 
@@ -189,10 +191,12 @@ def evaluate(config, receipt, report, *, one_hour):
                                             OccludedFrames, window_starts)
 
     model, feeder, device = load_evaluation(config, receipt['checkpoint'])
-    mask_seeds = MASK_SEEDS[:1] if one_hour else MASK_SEEDS
+    clean_only = preset == 'clean-12'
+    frame_counts = (0,) if clean_only else FRAME_COUNTS
+    mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' else MASK_SEEDS
     windows, rows = {}, []
-    for count in FRAME_COUNTS:
-        for seed in (mask_seeds if count else mask_seeds[:1]):
+    for count in frame_counts:
+        for seed in (mask_seeds if count else (MASK_SEEDS[0],)):
             starts = window_starts(len(feeder), count, seed)
             windows[f'frames_{count}_seed_{seed}'] = starts
             top1 = evaluate_top1(model, OccludedFrames(feeder, starts, count), config, device)
@@ -201,7 +205,10 @@ def evaluate(config, receipt, report, *, one_hour):
             rows.append(dict(model='ctrgcn_mamba_frame300', train_seed=config['seed'], frames=count,
                              mask_seed=seed if count else '', top1=top1))
 
-    run_rows, _ = summarize(rows, FRAME_COUNTS)
+    if clean_only:
+        run_rows = [dict(model=rows[0]['model'], train_seed=config['seed'], frames_0=rows[0]['top1'])]
+    else:
+        run_rows, _ = summarize(rows, frame_counts)
     with tempfile.TemporaryDirectory(dir=report.parent, prefix='.frame300-eval-') as directory:
         temporary = Path(directory)
         write_csv(temporary / 'per_mask.csv', rows)
@@ -209,8 +216,8 @@ def evaluate(config, receipt, report, *, one_hour):
         np.savez_compressed(temporary / 'windows.npz', samples=feeder.sample_name, **windows)
         artifacts = {name: digest(temporary / name) for name in ('per_mask.csv', 'summary.csv', 'windows.npz')}
         json_write(temporary / 'baseline.json', dict(receipt, scores=run_rows[0], artifacts=artifacts,
-                   aligned_frames=ALIGNED_FRAMES, occlusion_prefix=OCCLUSION_PREFIX, frame_counts=FRAME_COUNTS,
-                   mask_seeds=mask_seeds, split='NTU60 X-Sub test', samples=len(feeder),
+                   aligned_frames=ALIGNED_FRAMES, occlusion_prefix=OCCLUSION_PREFIX, frame_counts=frame_counts,
+                   mask_seeds=() if clean_only else mask_seeds, split='NTU60 X-Sub test', samples=len(feeder),
                    gpu=torch.cuda.get_device_name(device), torch_version=str(torch.__version__)))
         temporary.rename(report)
 
@@ -295,10 +302,10 @@ def run(args):
         config = read_config(args)
         check_archive(args.data)
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-        receipt = train(config, digest(args.data), revision, one_hour=args.one_hour)
+        receipt = train(config, digest(args.data), revision, preset=args.preset)
         report = args.out / 'results'
         if not report.exists():
-            evaluate(config, receipt, report, one_hour=args.one_hour)
+            evaluate(config, receipt, report, preset=args.preset)
         verify_report(report, receipt)
         print(f'Baseline fixed: {report / "baseline.json"}', flush=True)
     if args.shutdown:
@@ -313,8 +320,12 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--batch-size', type=int, help='Override the training and evaluation batch size')
-    parser.add_argument('--one-hour', action='store_true',
-                        help='Train for 7 epochs and use one fixed mask seed per occlusion length')
+    presets = parser.add_mutually_exclusive_group()
+    presets.add_argument('--one-hour', dest='preset', action='store_const', const='one-hour',
+                         help='Train for 7 epochs and use one fixed mask seed per occlusion length')
+    presets.add_argument('--clean-12', dest='preset', action='store_const', const='clean-12',
+                         help='Train from scratch for 12 epochs and evaluate only clean Top-1')
+    parser.set_defaults(preset='standard')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
     mode.add_argument('--audit-frame-copies', nargs='?', const='50', choices=('50', 'all'),
@@ -326,7 +337,8 @@ def main():
     if args.device < 0 or (args.batch_size is not None and args.batch_size < 1):
         parser.error('Device must be nonnegative and batch size must be positive.')
     if args.out is None:
-        args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_1h') if args.one_hour else DEFAULT_OUT
+        suffix = {'standard': '', 'one-hour': '_1h', 'clean-12': '_clean12'}[args.preset]
+        args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + suffix)
     if args.smoke_only:
         smoke(read_config(args))
         return

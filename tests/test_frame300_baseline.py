@@ -100,7 +100,7 @@ class Frame300ShutdownTests(unittest.TestCase):
     def test_shutdown_runs_only_after_training_and_report_verification(self):
         for failing_stage in ('train', 'evaluate', 'verify_report', None):
             with self.subTest(failing_stage=failing_stage), tempfile.TemporaryDirectory() as directory:
-                args = SimpleNamespace(data=Path('data.npz'), out=Path(directory), shutdown=True, one_hour=True,
+                args = SimpleNamespace(data=Path('data.npz'), out=Path(directory), shutdown=True, preset='clean-12',
                                        audit_frame_copies=False)
                 with patch.multiple(baseline, **{name: DEFAULT for name in (
                         'read_config', 'check_shutdown_command', 'check_archive', 'digest', 'train',
@@ -110,8 +110,8 @@ class Frame300ShutdownTests(unittest.TestCase):
                     if failing_stage is None:
                         baseline.run(args)
                         stages['train'].assert_called_once()
-                        self.assertTrue(stages['train'].call_args.kwargs['one_hour'])
-                        self.assertTrue(stages['evaluate'].call_args.kwargs['one_hour'])
+                        self.assertEqual(stages['train'].call_args.kwargs['preset'], 'clean-12')
+                        self.assertEqual(stages['evaluate'].call_args.kwargs['preset'], 'clean-12')
                         stages['verify_report'].assert_called_once()
                         stages['request_shutdown'].assert_called_once_with(baseline.SHUTDOWN)
                     else:
@@ -168,11 +168,42 @@ class Frame300ShutdownTests(unittest.TestCase):
 class Frame300BudgetTests(unittest.TestCase):
     def test_one_hour_changes_the_epoch_schedule_only(self):
         args = SimpleNamespace(out=Path('baseline'), data=Path('NTU60_CS.npz'),
-                               device=0, batch_size=None, one_hour=False)
+                               device=0, batch_size=None, preset='standard')
         standard = baseline.read_config(args)
-        args.one_hour = True
+        args.preset = 'one-hour'
         short = baseline.read_config(args)
         self.assertEqual(short, dict(standard, num_epoch=7, warm_up_epoch=1, step=[4, 6]))
         self.assertEqual(standard['num_epoch'], 65)
         self.assertEqual(short['model_args']['in_channels'], 9)
         self.assertTrue(short['train_final_only'])
+
+    def test_clean12_preserves_input_and_uses_a_fresh_training_schedule(self):
+        args = SimpleNamespace(out=Path('baseline'), data=Path('NTU60_CS.npz'),
+                               device=0, batch_size=None, preset='standard')
+        standard = baseline.read_config(args)
+        args.preset = 'clean-12'
+        clean = baseline.read_config(args)
+        self.assertEqual(clean, dict(standard, num_epoch=12, warm_up_epoch=1, step=[7, 10]))
+        self.assertTrue(clean['train_final_only'])
+        self.assertFalse(clean.get('weights'))
+
+    def test_clean12_only_evaluates_zero_frames_and_writes_a_verified_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            archive = out / 'ntu.npz'
+            xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+            np.savez(archive, x_test=xyz, y_test=[[1]])
+            feeder = Feeder(archive, split='test')
+            report = out / 'results'
+            receipt = {'checkpoint': 'runs-12-15024.pt', 'epoch': 12}
+            with patch.object(baseline, 'load_evaluation', return_value=(None, feeder, None)), \
+                    patch.object(baseline, 'evaluate_top1', return_value=85.5) as score, \
+                    patch('torch.cuda.get_device_name', return_value='test GPU'):
+                baseline.evaluate({'seed': 1}, receipt, report, preset='clean-12')
+            score.assert_called_once()
+            self.assertEqual(score.call_args.args[1].count, 0)
+            result = baseline.verify_report(report, receipt)
+            self.assertEqual(result['frame_counts'], [0])
+            self.assertEqual(result['mask_seeds'], [])
+            self.assertEqual(result['scores']['frames_0'], 85.5)
+            self.assertNotIn('occluded_mean', result['scores'])
