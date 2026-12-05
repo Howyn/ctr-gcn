@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import DEFAULT, patch
 
 import numpy as np
+import torch
 
 from feeders.feeder_ntu_frame300 import FRAME_COUNTS, Feeder, OccludedFrames, frame_features, window_starts
 from tools import run_frame300_baseline as baseline
@@ -80,6 +81,26 @@ class Frame300FeatureTests(unittest.TestCase):
             self.assertEqual((train[0][1], clean[0][1]), (1, 0))
             audit = OccludedFrames(test, [8], 10, mask_all_copies=True)
             np.testing.assert_array_equal(audit[0][0], frame_features(skeleton(), 8, 10, mask_all_copies=True))
+
+    def test_rotation_only_changes_training_xyz_before_deriving_the_other_channels(self):
+        xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'ntu.npz'
+            np.savez(archive, x_train=xyz, y_train=[[1]], x_test=xyz, y_test=[[1]])
+            clean = Feeder(archive, split='test')[0][0]
+            augmented = Feeder(archive, split='train', rotation_radians=0.2)
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(2)
+                rotated = augmented[0][0]
+            self.assertFalse(np.allclose(rotated[:3], clean[:3]))
+            np.testing.assert_allclose(np.linalg.norm(rotated[:3], axis=0), np.linalg.norm(clean[:3], axis=0),
+                                       rtol=1e-6, atol=1e-6)
+            np.testing.assert_array_equal(rotated[3:6], rotated[:3] - rotated[:3, :, 1:2])
+            np.testing.assert_array_equal(rotated[6:, :-1], rotated[:3, 1:] - rotated[:3, :-1])
+            np.testing.assert_array_equal(rotated[..., 1], 0)
+            np.testing.assert_array_equal(clean, frame_features(skeleton()))
+            with self.assertRaisesRegex(ValueError, 'only available for training'):
+                Feeder(archive, split='test', rotation_radians=0.2)
 
 
 class Frame300ShutdownTests(unittest.TestCase):
@@ -210,6 +231,11 @@ class Frame300BudgetTests(unittest.TestCase):
                 self.assertEqual(config, dict(clean12, work_dir=str(args.out / 'train'), weights=str(checkpoint),
                                              start_epoch=12, num_epoch=20, warm_up_epoch=0, base_lr=0.001,
                                              lr_decay_rate=0.25, step=[17]))
+                args.preset = 'rotate-clean-18'
+                rotated = baseline.read_config(args, data_sha256='ntu')
+                self.assertEqual(rotated, dict(config, num_epoch=18, base_lr=0.0005, step=[16],
+                                              train_feeder_args=dict(config['train_feeder_args'], rotation_radians=0.2)))
+                self.assertEqual(rotated['test_feeder_args'], clean12['test_feeder_args'])
                 checkpoint.write_bytes(b'changed')
                 with self.assertRaisesRegex(ValueError, 'inputs differ'):
                     baseline.read_config(args, data_sha256='ntu')

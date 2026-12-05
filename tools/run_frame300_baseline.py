@@ -33,7 +33,7 @@ def read_config(args, *, data_sha256=None):
         config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
     elif args.preset == 'clean-12':
         config.update(num_epoch=12, warm_up_epoch=1, step=[7, 10])
-    elif args.preset == 'continue-clean-20':
+    elif args.preset in ('continue-clean-20', 'rotate-clean-18'):
         if args.out.resolve() == CLEAN12_OUT.resolve():
             raise ValueError('Use a separate --out for the continuation run.')
         source = CLEAN12_OUT / 'train'
@@ -49,7 +49,12 @@ def read_config(args, *, data_sha256=None):
                 or digest(snapshot) != receipt['launch_config_sha256']):
             raise ValueError(f'Continuation inputs differ from the completed clean-12 run in {source}')
         config.update(work_dir=str(args.out / 'train'), device=[args.device], weights=str(checkpoint), start_epoch=12,
-                      num_epoch=20, warm_up_epoch=0, base_lr=0.001, lr_decay_rate=0.25, step=[17])
+                      warm_up_epoch=0, lr_decay_rate=0.25)
+        if args.preset == 'rotate-clean-18':
+            config.update(num_epoch=18, base_lr=0.0005, step=[16])
+            config['train_feeder_args']['rotation_radians'] = 0.2
+        else:
+            config.update(num_epoch=20, base_lr=0.001, step=[17])
     if args.batch_size is not None:
         config.update(batch_size=args.batch_size, test_batch_size=args.batch_size)
     for split in SPLIT_SIZES:
@@ -213,7 +218,7 @@ def evaluate(config, receipt, report, *, preset):
                                             OccludedFrames, window_starts)
 
     model, feeder, device = load_evaluation(config, receipt['checkpoint'])
-    clean_only = preset in ('clean-12', 'continue-clean-20')
+    clean_only = preset in ('clean-12', 'continue-clean-20', 'rotate-clean-18')
     frame_counts = (0,) if clean_only else FRAME_COUNTS
     mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' else MASK_SEEDS
     windows, rows = {}, []
@@ -350,6 +355,8 @@ def main():
                          help='Train from scratch for 12 epochs and evaluate only clean Top-1')
     presets.add_argument('--continue-clean-20', dest='preset', action='store_const', const='continue-clean-20',
                          help='Continue the saved clean-12 model through epoch 20 and evaluate clean Top-1')
+    presets.add_argument('--rotate-clean-18', dest='preset', action='store_const', const='rotate-clean-18',
+                         help='Fine-tune the saved clean-12 model with rotation for 6 epochs and evaluate clean Top-1')
     parser.set_defaults(preset='standard')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
@@ -363,7 +370,7 @@ def main():
         parser.error('Device must be nonnegative and batch size must be positive.')
     if args.out is None:
         suffix = {'standard': '', 'one-hour': '_1h', 'clean-12': '_clean12',
-                  'continue-clean-20': '_clean20_resume'}[args.preset]
+                  'continue-clean-20': '_clean20_resume', 'rotate-clean-18': '_clean18_rotate'}[args.preset]
         args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + suffix)
     if args.smoke_only:
         smoke(read_config(args))

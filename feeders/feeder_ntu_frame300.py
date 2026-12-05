@@ -4,6 +4,7 @@ import numpy as np
 from torch.utils.data import Dataset
 
 from feeders.feeder_ntu import Feeder as JointFeeder
+from feeders.tools import random_rot
 
 
 ALIGNED_FRAMES = 300
@@ -51,14 +52,22 @@ def frame_features(raw, start=0, count=0, *, mask_all_copies=False):
 
 
 class Feeder(JointFeeder):
-    def __init__(self, data_path, split, debug=False):
+    def __init__(self, data_path, split, debug=False, rotation_radians=0.0):
+        if not np.isfinite(rotation_radians) or rotation_radians < 0:
+            raise ValueError('The rotation limit must be finite and nonnegative.')
+        if rotation_radians and split not in ('train', 'development'):
+            raise ValueError('Random rotation is only available for training.')
+        self.rotation_radians = rotation_radians
         super().__init__(data_path=data_path, split=split, debug=debug)
 
     def __getitem__(self, index):
         return self.window_sample(index, 0, 0)
 
     def window_sample(self, index, start, count, *, mask_all_copies=False):
-        data = frame_features(self.raw_sample(index), start, count, mask_all_copies=mask_all_copies)
+        raw = self.raw_sample(index)
+        if self.rotation_radians:
+            raw = random_rot(raw.astype(np.float32, copy=False), theta=self.rotation_radians).numpy()
+        data = frame_features(raw, start, count, mask_all_copies=mask_all_copies)
         return data, self.label[index], index
 
 
