@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -12,6 +11,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from tools.autodl_shutdown import digest as file_digest
+
 CONFIG = ROOT / 'config/nturgbd-cross-subject/frame_occlusion_joint.yaml'
 MODEL_CLASSES = {'stgcn': 'model.st_gcn_joint.Model', 'ctr': 'model.ctrgcn.Model',
                  'mamba': 'model.ctrgcn_mamba.Model'}
@@ -47,11 +49,6 @@ def final_checkpoint(directory):
     if len(paths) != 1 or paths[0].stat().st_size == 0:
         raise FileNotFoundError(f'Expected one completed epoch-{FINAL_EPOCH} checkpoint in {directory}')
     return paths[0]
-
-
-def file_digest(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def train(args, model, seed):

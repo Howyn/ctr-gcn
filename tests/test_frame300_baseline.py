@@ -1,0 +1,104 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import DEFAULT, patch
+
+import numpy as np
+
+from feeders.feeder_ntu_frame300 import FRAME_COUNTS, Feeder, OccludedFrames, frame_features, window_starts
+from tools import run_frame300_baseline as baseline
+
+
+def skeleton():
+    raw = np.zeros((3, 30, 25, 2), dtype=np.float32)
+    values = np.arange(12, dtype=np.float32)[:, None] + np.arange(25, dtype=np.float32)[None, :] - 1
+    raw[:, :12, :, 0] = values
+    return raw
+
+
+class Frame300FeatureTests(unittest.TestCase):
+    def test_repetition_relative_coordinates_and_absent_actor(self):
+        raw = skeleton()
+        features = frame_features(raw)
+        self.assertEqual(features.shape, (9, 300, 25, 2))
+        self.assertEqual(features.dtype, np.float32)
+        np.testing.assert_array_equal(features[:3, 12:24], raw[:, :12])
+        np.testing.assert_array_equal(features[3:6, :, 1], 0)
+        np.testing.assert_array_equal(features[3:6, 0, 2, 0], 1)
+        np.testing.assert_array_equal(features[6:, 0, :, 0], 1)
+        np.testing.assert_array_equal(features[6:, -1], 0)
+        np.testing.assert_array_equal(features[..., 1], 0)
+
+    def test_occlusion_preserves_positions_and_zeros_motion_on_both_boundaries(self):
+        raw = skeleton()
+        original = raw.copy()
+        unmasked = frame_features(raw)
+        masked = frame_features(raw, start=5, count=50)
+        np.testing.assert_array_equal(masked[:, 5:55], 0)
+        np.testing.assert_array_equal(masked[6:, 4], 0)
+        np.testing.assert_array_equal(masked[:6, :5], unmasked[:6, :5])
+        np.testing.assert_array_equal(masked[:, 55:], unmasked[:, 55:])
+        np.testing.assert_array_equal(raw, original)
+
+    def test_naturally_missing_person_frame_invalidates_adjacent_motion(self):
+        raw = skeleton()
+        raw[:, 3:10, :, 1] = raw[:, 3:10, :, 0]
+        features = frame_features(raw)
+        np.testing.assert_array_equal(features[:, :3, :, 1], 0)
+        np.testing.assert_array_equal(features[6:, 9, :, 1], 0)
+        np.testing.assert_array_equal(features[6:, 3, :, 1], 1)
+
+    def test_all_window_lengths_are_reproducible_and_fit_in_first_100_frames(self):
+        for count in FRAME_COUNTS:
+            starts = window_starts(100, count, 2026)
+            np.testing.assert_array_equal(starts, window_starts(100, count, 2026))
+            self.assertTrue(((starts >= 0) & (starts + count <= 100)).all())
+        np.testing.assert_array_equal(window_starts(100, 0, 2026), 0)
+
+    def test_training_and_clean_evaluation_share_features_and_use_separate_splits(self):
+        xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'ntu.npz'
+            np.savez(archive, x_train=xyz, y_train=[[0, 1]], x_test=xyz, y_test=[[1, 0]])
+            train = Feeder(archive, split='train')
+            test = Feeder(archive, split='test')
+            clean = OccludedFrames(test, window_starts(1, 0, 2026), 0)
+            np.testing.assert_array_equal(train[0][0], clean[0][0])
+            self.assertEqual((train[0][1], clean[0][1]), (1, 0))
+
+
+class Frame300ShutdownTests(unittest.TestCase):
+    def test_verification_rejects_a_changed_evaluation_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory)
+            receipt = {'checkpoint_sha256': 'test-checkpoint'}
+            files = ('per_mask.csv', 'summary.csv', 'windows.npz')
+            for name in files:
+                (report / name).write_text(name, encoding='utf-8')
+            artifacts = {name: baseline.digest(report / name) for name in files}
+            baseline.json_write(report / 'baseline.json', dict(receipt, artifacts=artifacts))
+            baseline.verify_report(report, receipt)
+            (report / 'summary.csv').write_text('changed', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'summary.csv'):
+                baseline.verify_report(report, receipt)
+
+    def test_shutdown_runs_only_after_training_and_report_verification(self):
+        for failing_stage in ('train', 'evaluate', 'verify_report', None):
+            with self.subTest(failing_stage=failing_stage), tempfile.TemporaryDirectory() as directory:
+                args = SimpleNamespace(data=Path('data.npz'), out=Path(directory), shutdown=True)
+                with patch.multiple(baseline, **{name: DEFAULT for name in (
+                        'read_config', 'check_shutdown_command', 'check_archive', 'digest', 'train',
+                        'evaluate', 'verify_report', 'request_shutdown')}) as stages, \
+                        patch.object(subprocess, 'check_output', return_value='test-commit'), \
+                        patch.object(baseline.os, 'sync', create=True):
+                    if failing_stage is None:
+                        baseline.run(args)
+                        stages['verify_report'].assert_called_once()
+                        stages['request_shutdown'].assert_called_once_with(baseline.SHUTDOWN)
+                    else:
+                        stages[failing_stage].side_effect = RuntimeError(failing_stage)
+                        with self.assertRaisesRegex(RuntimeError, failing_stage):
+                            baseline.run(args)
+                        stages['request_shutdown'].assert_not_called()

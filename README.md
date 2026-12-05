@@ -214,6 +214,40 @@ python main.py --config <work_dir>/config.yaml --work-dir <work_dir> --phase tes
 python ensemble.py --datasets ntu120/xsub --joint-dir work_dir/ntu120/csub/ctrgcn --bone-dir work_dir/ntu120/csub/ctrgcn_bone --joint-motion-dir work_dir/ntu120/csub/ctrgcn_motion --bone-motion-dir work_dir/ntu120/csub/ctrgcn_bone_motion
 ```
 
+### NTU60 X-Sub 300-frame Mamba baseline on AutoDL
+
+Use the existing Linux CUDA/Mamba environment and the prepared X-Sub archive.
+The baseline trains from scratch with seed 1 and saves the final epoch-65 checkpoint.
+Each clean XYZ clip is repeated to 300 frames. Evaluation zeroes a consecutive
+window in the first 100 aligned frames before producing the nine input channels
+in the order XYZ, coordinates relative to NTU joint 2, and forward displacement.
+A displacement is zero if either frame lacks the actor. This applies at both
+ends of an occlusion. The last displacement is also zero.
+
+```bash
+cd /autodl-tmp/ctr-gcn
+mkdir -p logs
+nohup python -u tools/run_frame300_baseline.py \
+  --data /autodl-tmp/ctr-gcn/data/ntu/NTU60_CS.npz \
+  --out /autodl-tmp/ctr-gcn/work_dir/ntu60/xsub/ctrgcn_mamba_frame300 \
+  --device 0 --shutdown > logs/ctrgcn_mamba_frame300.log 2>&1 < /dev/null &
+```
+
+The launcher checks a CUDA forward/backward pass at the configured batch size
+before training. The default is 32, with SGD base LR 0.025 and five warm-up
+epochs. `--batch-size` overrides the training and evaluation batch sizes.
+Training progress is written to `train/training_console.log` under the output
+directory. `results/summary.csv` reports clean Top-1 and the mean across the
+10, 20, 30, 40 and 50 frame conditions. `results/windows.npz` stores zero-based
+window starts for seeds 2026, 2027 and 2028. `results/baseline.json` records the
+Git commit, data and final checkpoint checksums, and artifact checksums.
+
+With `--shutdown`, the launcher requests AutoDL power-off after successful
+training, evaluation and artifact verification. An evaluation failure leaves
+the completed checkpoint available. Rerun the same command with the same
+checkout and arguments to retry evaluation. An interrupted training run has
+no complete checkpoint to reuse. Use a new `--out` for a fresh run.
+
 ### NTU60 Joint continuous-frame occlusion study
 
 Use the existing AutoDL PyTorch/Mamba environment and `data/ntu/NTU60_CS.npz`.

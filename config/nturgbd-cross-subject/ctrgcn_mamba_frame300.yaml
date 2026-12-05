@@ -1,0 +1,43 @@
+work_dir: ./work_dir/ntu60/xsub/ctrgcn_mamba_frame300/train
+phase: train
+train_final_only: true
+seed: 1
+
+feeder: feeders.feeder_ntu_frame300.Feeder
+train_feeder_args:
+  data_path: data/ntu/NTU60_CS.npz
+  split: train
+  debug: false
+test_feeder_args:
+  data_path: data/ntu/NTU60_CS.npz
+  split: test
+  debug: false
+
+model: model.ctrgcn_mamba.Model
+model_args:
+  num_class: 60
+  num_point: 25
+  num_person: 2
+  in_channels: 9
+  graph: graph.ntu_rgb_d.Graph
+  graph_args:
+    labeling_mode: spatial
+  mamba_d_state: 16
+  mamba_d_conv: 4
+  mamba_expand: 2
+
+optimizer: SGD
+base_lr: 0.025
+warm_up_epoch: 5
+step: [35, 55]
+lr_decay_rate: 0.1
+weight_decay: 0.0004
+nesterov: true
+num_epoch: 65
+batch_size: 32
+test_batch_size: 32
+device: [0]
+num_worker: 1
+amp: true
+fast: true
+cpu_threads: 1

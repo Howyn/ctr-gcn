@@ -1,0 +1,256 @@
+"""Train one clean NTU60 X-Sub baseline, evaluate frame occlusion, and optionally shut down AutoDL."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tools.autodl_shutdown import check_shutdown_command, digest, request_shutdown
+from tools.run_frame_occlusion import summarize, write_csv
+
+
+CONFIG = ROOT / 'config/nturgbd-cross-subject/ctrgcn_mamba_frame300.yaml'
+DEFAULT_OUT = ROOT / 'work_dir/ntu60/xsub/ctrgcn_mamba_frame300'
+SHUTDOWN = Path('/usr/bin/shutdown')
+SPLIT_SIZES = {'train': 40091, 'test': 16487}
+
+
+def read_config(args):
+    import yaml
+
+    config = yaml.safe_load(CONFIG.read_text(encoding='utf-8'))
+    config.update(work_dir=str(args.out / 'train'), device=[args.device])
+    if args.batch_size is not None:
+        config.update(batch_size=args.batch_size, test_batch_size=args.batch_size)
+    for split in SPLIT_SIZES:
+        config[f'{split}_feeder_args']['data_path'] = str(args.data)
+    return config
+
+
+def check_archive(path):
+    from tools.audit_occlusion import npz_shape
+
+    for split, size in SPLIT_SIZES.items():
+        if (npz_shape(path, f'x_{split}') != (size, 300, 150)
+                or npz_shape(path, f'y_{split}') != (size, 60)):
+            raise ValueError(f'Expected the prepared NTU60 X-Sub {split} split in {path}')
+
+
+def smoke(config):
+    import numpy as np
+    import torch
+
+    from feeders.feeder_ntu_frame300 import frame_features
+    from model.ctrgcn_mamba import Model
+    from tools.check_mamba import run_backward_check
+
+    if not torch.cuda.is_available():
+        raise RuntimeError('The official Mamba-1 CUDA extensions and a CUDA GPU are required.')
+    torch.set_num_threads(config['cpu_threads'])
+    torch.manual_seed(config['seed'])
+    torch.backends.cuda.matmul.allow_tf32 = config['fast']
+    torch.backends.cudnn.allow_tf32 = config['fast']
+    torch.backends.cudnn.benchmark = config['fast']
+    device = torch.device('cuda', config['device'][0])
+    model = Model(**config['model_args']).to(device)
+    rng = np.random.default_rng(config['seed'])
+    samples = [frame_features(rng.standard_normal((3, 111, 25, 2), dtype=np.float32))
+               for _ in range(config['batch_size'])]
+    data = torch.from_numpy(np.stack(samples)).to(device)
+    labels = torch.arange(len(data), device=device) % config['model_args']['num_class']
+    optimizer = torch.optim.SGD(model.parameters(), lr=config['base_lr'] / config['warm_up_epoch'],
+                                momentum=0.9, nesterov=config['nesterov'],
+                                weight_decay=config['weight_decay'])
+    scaler = torch.amp.GradScaler('cuda', enabled=config['amp'])
+    run_backward_check(model, optimizer, scaler, data, labels, config['amp'], required_steps=1)
+    print(f'CUDA forward and backward passed for {tuple(data.shape)} on {torch.cuda.get_device_name(device)}.',
+          flush=True)
+
+
+def json_write(path, content):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(content, stream, indent=2, allow_nan=False)
+            stream.write('\n')
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def train(config, data_sha256, revision):
+    import yaml
+
+    work = Path(config['work_dir'])
+    snapshot = work / 'launch.yaml'
+    record = work / 'completed.json'
+    expected = {'data_sha256': data_sha256, 'git_commit': revision,
+                'epoch': config['num_epoch'], 'training_seed': config['seed']}
+    if work.exists():
+        if not record.is_file():
+            raise RuntimeError(f'Incomplete training found at {work}. Use a fresh --out for retraining.')
+        if yaml.safe_load(snapshot.read_text(encoding='utf-8')) != config:
+            raise ValueError(f'Completed training used a different configuration: {snapshot}')
+        saved = json.loads(record.read_text(encoding='utf-8'))
+        if any(saved[key] != value for key, value in expected.items()):
+            raise ValueError(f'Completed training used a different data file or code revision: {record}')
+    else:
+        # A failed CUDA probe leaves the training directory available for a retry.
+        subprocess.run([sys.executable, str(ROOT / 'main.py'), '--help'], cwd=ROOT,
+                       stdout=subprocess.DEVNULL, check=True)
+        subprocess.run([sys.executable, '-u', str(Path(__file__).resolve()), '--smoke-only',
+                        '--device', str(config['device'][0]), '--batch-size', str(config['batch_size'])],
+                       cwd=ROOT, check=True)
+        work.mkdir()
+        snapshot.write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
+        training_log = work / 'training_console.log'
+        print(f'Training log: {training_log}', flush=True)
+        with training_log.open('w', encoding='utf-8') as console:
+            subprocess.run([sys.executable, '-u', str(ROOT / 'main.py'), '--config', str(snapshot)],
+                           cwd=ROOT, stdout=console, stderr=subprocess.STDOUT, check=True)
+        saved = None
+
+    matches = list(work.glob(f'runs-{config["num_epoch"]}-*.pt'))
+    if len(matches) != 1 or matches[0].stat().st_size == 0:
+        raise ValueError(f'Expected exactly one nonempty final-epoch checkpoint in {work}')
+    checkpoint = matches[0]
+    receipt = dict(expected, checkpoint=str(checkpoint), checkpoint_sha256=digest(checkpoint),
+                   launch_config_sha256=digest(snapshot))
+    if saved is not None:
+        if saved != receipt:
+            raise ValueError(f'Completed training artifacts have changed: {work}')
+    else:
+        json_write(record, receipt)
+    print(f'Final checkpoint verified: {checkpoint}', flush=True)
+    return receipt
+
+
+def evaluate(config, receipt, report):
+    import numpy as np
+    import torch
+
+    from feeders.feeder_ntu_frame300 import (ALIGNED_FRAMES, FRAME_COUNTS, MASK_SEEDS, OCCLUSION_PREFIX,
+                                            Feeder, OccludedFrames, window_starts)
+    from model.ctrgcn_mamba import Model
+
+    device = torch.device('cuda', config['device'][0])
+    torch.set_num_threads(config['cpu_threads'])
+    torch.backends.cuda.matmul.allow_tf32 = config['fast']
+    torch.backends.cudnn.allow_tf32 = config['fast']
+    torch.backends.cudnn.benchmark = config['fast']
+    model = Model(**config['model_args']).to(device).eval()
+    model.load_state_dict(torch.load(receipt['checkpoint'], map_location='cpu', weights_only=True), strict=True)
+    feeder = Feeder(**config['test_feeder_args'])
+    if len(feeder) != SPLIT_SIZES['test']:
+        raise ValueError('Expected the complete NTU60 X-Sub test split.')
+
+    windows, rows = {}, []
+    for count in FRAME_COUNTS:
+        for seed in (MASK_SEEDS if count else (MASK_SEEDS[0],)):
+            starts = window_starts(len(feeder), count, seed)
+            windows[f'frames_{count}_seed_{seed}'] = starts
+            loader = torch.utils.data.DataLoader(OccludedFrames(feeder, starts, count),
+                                                 batch_size=config['test_batch_size'], shuffle=False,
+                                                 num_workers=config['num_worker'], pin_memory=True)
+            hits = torch.zeros((), dtype=torch.long, device=device)
+            finite = torch.ones((), dtype=torch.bool, device=device)
+            total = 0
+            with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=config['amp']):
+                for data, target, _ in loader:
+                    logits = model(data.to(device, non_blocking=True))
+                    target = target.to(device, non_blocking=True)
+                    finite &= torch.isfinite(logits).all()
+                    hits += (logits.argmax(1) == target).sum()
+                    total += len(target)
+            if total != len(feeder) or not finite.item():
+                raise RuntimeError(f'Incomplete evaluation or non-finite logits for {count} frames, seed {seed}.')
+            top1 = 100 * hits.item() / total
+            print(f'{count} frames, seed {seed if count else "clean"}: {top1:.3f}% ({total} samples)', flush=True)
+            rows.append(dict(model='ctrgcn_mamba_frame300', train_seed=config['seed'], frames=count,
+                             mask_seed=seed if count else '', top1=top1))
+
+    run_rows, _ = summarize(rows, FRAME_COUNTS)
+    with tempfile.TemporaryDirectory(dir=report.parent, prefix='.frame300-eval-') as directory:
+        temporary = Path(directory)
+        write_csv(temporary / 'per_mask.csv', rows)
+        write_csv(temporary / 'summary.csv', run_rows)
+        np.savez_compressed(temporary / 'windows.npz', samples=feeder.sample_name, **windows)
+        artifacts = {name: digest(temporary / name) for name in ('per_mask.csv', 'summary.csv', 'windows.npz')}
+        json_write(temporary / 'baseline.json', dict(receipt, scores=run_rows[0], artifacts=artifacts,
+                   aligned_frames=ALIGNED_FRAMES, occlusion_prefix=OCCLUSION_PREFIX, frame_counts=FRAME_COUNTS,
+                   mask_seeds=MASK_SEEDS, split='NTU60 X-Sub test', samples=len(feeder),
+                   gpu=torch.cuda.get_device_name(device), torch_version=str(torch.__version__)))
+        temporary.rename(report)
+
+
+def verify_report(report, receipt):
+    metadata = json.loads((report / 'baseline.json').read_text(encoding='utf-8'))
+    if any(metadata[key] != value for key, value in receipt.items()):
+        raise ValueError(f'Evaluation report does not match the final checkpoint: {report}')
+    for name in ('per_mask.csv', 'summary.csv', 'windows.npz'):
+        if digest(report / name) != metadata['artifacts'][name]:
+            raise ValueError(f'Evaluation artifact was changed: {report / name}')
+
+
+def run(args):
+    config = read_config(args)
+    if args.shutdown:
+        check_shutdown_command(SHUTDOWN)
+    check_archive(args.data)
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    receipt = train(config, digest(args.data), revision)
+    report = args.out / 'results'
+    if not report.exists():
+        evaluate(config, receipt, report)
+    verify_report(report, receipt)
+    print(f'Baseline fixed: {report / "baseline.json"}', flush=True)
+    if args.shutdown:
+        os.sync()
+        print('Checkpoint and evaluation verified. Requesting AutoDL shutdown.', flush=True)
+        request_shutdown(SHUTDOWN)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
+    parser.add_argument('--out', type=Path, default=DEFAULT_OUT)
+    parser.add_argument('--device', type=int, default=0)
+    parser.add_argument('--batch-size', type=int, help='Override the training and evaluation batch size')
+    parser.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
+    parser.add_argument('--shutdown', action='store_true', help='Power off only after verifying saved results')
+    args = parser.parse_args()
+    if not sys.platform.startswith('linux'):
+        parser.error('Run this experiment in the Linux CUDA environment.')
+    if args.device < 0 or (args.batch_size is not None and args.batch_size < 1):
+        parser.error('Device must be nonnegative and batch size must be positive.')
+    if args.smoke_only:
+        smoke(read_config(args))
+        return
+    args.data = args.data.resolve(strict=True)
+    args.out = args.out.resolve()
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    import fcntl
+
+    with (args.out / 'run.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.exit(1, f'An experiment already holds the run lock in {args.out}\n')
+        run(args)
+
+
+if __name__ == '__main__':
+    main()

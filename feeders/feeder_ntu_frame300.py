@@ -1,0 +1,71 @@
+"""NTU60 input for clean training and fixed-length consecutive-frame tests."""
+
+import numpy as np
+from torch.utils.data import Dataset
+
+from feeders.feeder_ntu import Feeder as JointFeeder
+
+
+ALIGNED_FRAMES = 300
+OCCLUSION_PREFIX = 100
+FRAME_COUNTS = (0, 10, 20, 30, 40, 50)
+MASK_SEEDS = (2026, 2027, 2028)
+REFERENCE_JOINT = 1  # NTU joint 2, using zero-based indexing.
+
+
+def window_starts(samples, count, seed):
+    if count not in FRAME_COUNTS:
+        raise ValueError(f'Unsupported frame occlusion length: {count}')
+    if count == 0:
+        return np.zeros(samples, dtype=np.int64)
+    return np.random.default_rng(seed).integers(0, OCCLUSION_PREFIX - count + 1, size=samples)
+
+
+def frame_features(raw, start=0, count=0):
+    """Repeat XYZ to 300 frames, mask a window, then derive relative XYZ and motion."""
+    if count not in FRAME_COUNTS or not 0 <= start <= OCCLUSION_PREFIX - count:
+        raise ValueError(f'Invalid frame window: start={start}, count={count}')
+
+    # CTR-GCN archives zero-fill absent actor slots. Test per actor rather than
+    # per joint: the centered reference joint can legitimately be at the origin.
+    observed = np.any(raw != 0, axis=(0, 2))  # T, M
+    frames = np.flatnonzero(observed.any(axis=1))
+    if not frames.size:
+        raise ValueError('Empty NTU skeleton sequence')
+    source = np.arange(ALIGNED_FRAMES) % (frames[-1] + 1)
+    visible = observed[source]
+    visible[start:start + count] = False
+
+    features = np.empty((9, ALIGNED_FRAMES, raw.shape[2], raw.shape[3]), dtype=np.float32)
+    xyz, relative, motion = features[:3], features[3:6], features[6:]
+    xyz[:] = raw[:, source]
+    xyz *= visible[:, None, :]
+    relative[:] = xyz - xyz[:, :, REFERENCE_JOINT:REFERENCE_JOINT + 1]
+    motion[:, :-1] = xyz[:, 1:] - xyz[:, :-1]
+    motion[:, :-1] *= (visible[1:] & visible[:-1])[:, None, :]
+    motion[:, -1] = 0
+    return features
+
+
+class Feeder(JointFeeder):
+    def __init__(self, data_path, split, debug=False):
+        super().__init__(data_path=data_path, split=split, debug=debug)
+
+    def __getitem__(self, index):
+        return self.window_sample(index, 0, 0)
+
+    def window_sample(self, index, start, count):
+        return frame_features(self.raw_sample(index), start, count), self.label[index], index
+
+
+class OccludedFrames(Dataset):
+    def __init__(self, feeder, starts, count):
+        self.feeder = feeder
+        self.starts = starts
+        self.count = count
+
+    def __len__(self):
+        return len(self.feeder)
+
+    def __getitem__(self, index):
+        return self.feeder.window_sample(index, self.starts[index], self.count)
