@@ -15,6 +15,7 @@ from model.mamba_frame_state import ScanInputs
 from model.ctrgcn_mamba_segment import Model as SegmentModel, SegmentReadout, VisibleLocalMotion
 from tools import run_frame300_baseline as baseline
 from tools import run_frame300_state_ablation as ablation
+from tools.watch_frame300_readout import verified_readout_results
 
 
 def skeleton():
@@ -282,6 +283,32 @@ class Frame300AblationTests(unittest.TestCase):
 
 
 class Frame300ShutdownTests(unittest.TestCase):
+    def test_readout_watcher_requires_completed_matching_evaluation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            train, report = out / 'train', out / 'results'
+            train.mkdir()
+            report.mkdir()
+            checkpoint = train / 'runs-18-22536.pt'
+            checkpoint.write_bytes(b'checkpoint')
+            receipt = dict(epoch=18, checkpoint=str(checkpoint), checkpoint_sha256=baseline.digest(checkpoint))
+            baseline.json_write(train / 'completed.json', receipt)
+            files = ('per_mask.csv', 'summary.csv', 'windows.npz')
+            for name in files:
+                (report / name).write_text(name, encoding='utf-8')
+            artifacts = {name: baseline.digest(report / name) for name in files}
+            result = dict(receipt, artifacts=artifacts, scores={'model': 'reliable-readout-local'},
+                          mask_policy='all_copies', frame_counts=[0, 10, 20, 30, 40, 50],
+                          source_windows_sha256='reference')
+            baseline.json_write(report / 'baseline.json', result)
+            self.assertEqual(verified_readout_results(out), report / 'summary.csv')
+            checkpoint.write_bytes(b'wrong checkpoint')
+            with self.assertRaisesRegex(ValueError, 'checkpoint'):
+                verified_readout_results(out)
+            (report / 'summary.csv').unlink()
+            with self.assertRaises(FileNotFoundError):
+                verified_readout_results(out)
+
     def test_verification_rejects_a_changed_evaluation_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory)
