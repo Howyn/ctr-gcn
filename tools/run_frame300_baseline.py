@@ -229,7 +229,7 @@ def audit_frame_copies(args):
     import numpy as np
     import yaml
 
-    from feeders.feeder_ntu_frame300 import MASK_SEEDS, OccludedFrames
+    from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS, OccludedFrames
 
     train_dir = args.out / 'train'
     report = args.out / 'results'
@@ -248,25 +248,42 @@ def audit_frame_copies(args):
     if args.batch_size is not None:
         config['test_batch_size'] = args.batch_size
 
-    count, seed = 50, MASK_SEEDS[0]
+    all_counts = args.audit_frame_copies == 'all'
+    counts = FRAME_COUNTS[1:] if all_counts else (50,)
+    seed = MASK_SEEDS[0]
     with (report / 'per_mask.csv').open(encoding='utf-8', newline='') as stream:
-        original = next(float(row['top1']) for row in csv.DictReader(stream)
-                        if row['frames'] == str(count) and row['mask_seed'] == str(seed))
+        original = {int(row['frames']): float(row['top1']) for row in csv.DictReader(stream)
+                    if row['mask_seed'] == str(seed)}
+    if any(count not in original for count in counts):
+        raise ValueError(f'Missing original scores for audit conditions in {report}')
     model, feeder, device = load_evaluation(config, checkpoint)
     with np.load(report / 'windows.npz') as windows:
         np.testing.assert_array_equal(windows['samples'], feeder.sample_name)
-        starts = windows[f'frames_{count}_seed_{seed}']
+        starts = {count: windows[f'frames_{count}_seed_{seed}'] for count in counts}
 
-    print(f'Auditing the saved {count}-frame windows on {len(feeder)} test samples.', flush=True)
-    dataset = OccludedFrames(feeder, starts, count, mask_all_copies=True)
-    masked = evaluate_top1(model, dataset, config, device)
-    output = args.out / 'audit_frame_copies_50.json'
-    json_write(output, dict(checkpoint=str(checkpoint), checkpoint_sha256=receipt['checkpoint_sha256'],
-                            data_sha256=receipt['data_sha256'], windows_sha256=metadata['artifacts']['windows.npz'],
-                            frames=count, mask_seed=seed, samples=len(feeder), clean_top1=metadata['scores']['frames_0'],
-                            window_only_top1=original, all_copies_top1=masked, drop_pp=original - masked))
-    print(f'50 frames: window only {original:.3f}%; all copies {masked:.3f}%; '
-          f'drop {original - masked:+.3f} pp. Saved {output}', flush=True)
+    print(f'Auditing the saved {list(counts)}-frame windows on {len(feeder)} test samples.', flush=True)
+    rows = []
+    for count in counts:
+        dataset = OccludedFrames(feeder, starts[count], count, mask_all_copies=True)
+        masked = evaluate_top1(model, dataset, config, device)
+        rows.append(dict(frames=count, window_only_top1=original[count], all_copies_top1=masked,
+                         drop_pp=original[count] - masked))
+        print(f'{count} frames: window only {original[count]:.3f}%; all copies {masked:.3f}%; '
+              f'drop {original[count] - masked:+.3f} pp.', flush=True)
+
+    audit = dict(checkpoint=str(checkpoint), checkpoint_sha256=receipt['checkpoint_sha256'],
+                 data_sha256=receipt['data_sha256'], windows_sha256=metadata['artifacts']['windows.npz'],
+                 mask_seed=seed, samples=len(feeder), clean_top1=metadata['scores']['frames_0'])
+    if all_counts:
+        audit.update(per_condition=rows, window_only_occluded_mean=float(np.mean([original[n] for n in counts])),
+                     all_copies_occluded_mean=float(np.mean([row['all_copies_top1'] for row in rows])))
+        output = args.out / 'audit_frame_copies_all.json'
+        print(f'All-copies occluded mean: {audit["all_copies_occluded_mean"]:.3f}%', flush=True)
+    else:
+        audit.update(rows[0])
+        output = args.out / 'audit_frame_copies_50.json'
+    json_write(output, audit)
+    print(f'Saved {output}', flush=True)
 
 
 def run(args):
@@ -300,8 +317,8 @@ def main():
                         help='Train for 7 epochs and use one fixed mask seed per occlusion length')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
-    mode.add_argument('--audit-frame-copies', action='store_true',
-                      help='Replay a completed run at 50 frames while masking all repeated copies')
+    mode.add_argument('--audit-frame-copies', nargs='?', const='50', choices=('50', 'all'),
+                      help='Replay 50 frames (default) or all nonzero conditions, masking all repeated copies')
     parser.add_argument('--shutdown', action='store_true', help='Power off only after verifying saved results')
     args = parser.parse_args()
     if not sys.platform.startswith('linux'):

@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -120,11 +121,48 @@ class Frame300ShutdownTests(unittest.TestCase):
                         stages['request_shutdown'].assert_not_called()
 
     def test_audit_does_not_enter_the_training_workflow(self):
-        args = SimpleNamespace(audit_frame_copies=True, shutdown=False)
+        args = SimpleNamespace(audit_frame_copies='50', shutdown=False)
         with patch.object(baseline, 'audit_frame_copies') as audit, patch.object(baseline, 'train') as train:
             baseline.run(args)
         audit.assert_called_once_with(args)
         train.assert_not_called()
+
+    def test_all_counts_audit_reuses_saved_windows_and_reports_both_means(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            train, report = out / 'train', out / 'results'
+            train.mkdir()
+            report.mkdir()
+            archive = out / 'ntu.npz'
+            xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+            np.savez(archive, x_test=xyz, y_test=[[1]])
+            feeder = Feeder(archive, split='test')
+            launch, checkpoint = train / 'launch.yaml', train / 'runs-7-8764.pt'
+            launch.write_text('test_feeder_args: {split: test}\n', encoding='utf-8')
+            checkpoint.write_bytes(b'test checkpoint')
+            receipt = dict(checkpoint=str(checkpoint), checkpoint_sha256=baseline.digest(checkpoint),
+                           data_sha256=baseline.digest(archive), launch_config_sha256=baseline.digest(launch))
+            baseline.json_write(train / 'completed.json', receipt)
+            counts = FRAME_COUNTS[1:]
+            baseline.write_csv(report / 'per_mask.csv', [dict(frames=n, mask_seed=2026, top1=90 - n / 10)
+                                                        for n in counts])
+            (report / 'summary.csv').write_text('frames_0\n82\n', encoding='utf-8')
+            np.savez(report / 'windows.npz', samples=feeder.sample_name,
+                     **{f'frames_{n}_seed_2026': [n // 10] for n in counts})
+            artifacts = {name: baseline.digest(report / name) for name in ('per_mask.csv', 'summary.csv', 'windows.npz')}
+            baseline.json_write(report / 'baseline.json', dict(receipt, artifacts=artifacts, scores={'frames_0': 82}))
+            args = SimpleNamespace(out=out, data=archive, device=0, batch_size=None, audit_frame_copies='all')
+            with patch.object(baseline, 'load_evaluation', return_value=(None, feeder, None)), \
+                    patch.object(baseline, 'evaluate_top1', side_effect=[100 - n for n in counts]) as score:
+                baseline.audit_frame_copies(args)
+            datasets = [call.args[1] for call in score.call_args_list]
+            self.assertEqual([item.count for item in datasets], list(counts))
+            self.assertEqual([item.starts[0] for item in datasets], [n // 10 for n in counts])
+            self.assertTrue(all(item.mask_all_copies for item in datasets))
+            result = json.loads((out / 'audit_frame_copies_all.json').read_text(encoding='utf-8'))
+            self.assertEqual(result['clean_top1'], 82)
+            self.assertEqual(result['window_only_occluded_mean'], 87)
+            self.assertEqual(result['all_copies_occluded_mean'], 70)
 
 
 class Frame300BudgetTests(unittest.TestCase):
