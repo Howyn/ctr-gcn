@@ -2,12 +2,14 @@
 
 import argparse
 import csv
+from importlib import import_module
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,8 +22,14 @@ from tools.run_frame_occlusion import summarize, write_csv
 CONFIG = ROOT / 'config/nturgbd-cross-subject/ctrgcn_mamba_frame300.yaml'
 DEFAULT_OUT = ROOT / 'work_dir/ntu60/xsub/ctrgcn_mamba_frame300'
 CLEAN12_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean12')
+CLEAN18_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean18')
 SHUTDOWN = Path('/usr/bin/shutdown')
 SPLIT_SIZES = {'train': 40091, 'test': 16487}
+SEGMENT_PRESETS = {
+    'segment-readout': dict(use_reliability=False, use_local_motion=False),
+    'reliable-readout': dict(use_reliability=True, use_local_motion=False),
+    'reliable-readout-local': dict(use_reliability=True, use_local_motion=True),
+}
 
 
 def read_config(args, *, data_sha256=None):
@@ -33,8 +41,11 @@ def read_config(args, *, data_sha256=None):
         config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
     elif args.preset == 'clean-12':
         config.update(num_epoch=12, warm_up_epoch=1, step=[7, 10])
-    elif args.preset == 'clean-18':
+    elif args.preset == 'clean-18' or args.preset in SEGMENT_PRESETS:
         config.update(num_epoch=18, warm_up_epoch=1, step=[10, 15])
+        if args.preset in SEGMENT_PRESETS:
+            config['model'] = 'model.ctrgcn_mamba_segment.Model'
+            config['model_args'].update(SEGMENT_PRESETS[args.preset])
     elif args.preset in ('continue-clean-20', 'rotate-clean-18'):
         if args.out.resolve() == CLEAN12_OUT.resolve():
             raise ValueError('Use a separate --out for the continuation run.')
@@ -64,6 +75,11 @@ def read_config(args, *, data_sha256=None):
     return config
 
 
+def configured_model(config):
+    module, name = config['model'].rsplit('.', 1)
+    return getattr(import_module(module), name)(**config['model_args'])
+
+
 def check_archive(path):
     from tools.audit_occlusion import npz_shape
 
@@ -78,7 +94,6 @@ def smoke(config):
     import torch
 
     from feeders.feeder_ntu_frame300 import frame_features
-    from model.ctrgcn_mamba import Model
     from tools.check_mamba import run_backward_check
 
     if not torch.cuda.is_available():
@@ -89,7 +104,7 @@ def smoke(config):
     torch.backends.cudnn.allow_tf32 = config['fast']
     torch.backends.cudnn.benchmark = config['fast']
     device = torch.device('cuda', config['device'][0])
-    model = Model(**config['model_args']).to(device)
+    model = configured_model(config).to(device)
     rng = np.random.default_rng(config['seed'])
     samples = [frame_features(rng.standard_normal((3, 111, 25, 2), dtype=np.float32))
                for _ in range(config['batch_size'])]
@@ -100,6 +115,22 @@ def smoke(config):
                                 weight_decay=config['weight_decay'])
     scaler = torch.amp.GradScaler('cuda', enabled=config['amp'])
     run_backward_check(model, optimizer, scaler, data, labels, config['amp'], required_steps=1)
+    if config['model'] == 'model.ctrgcn_mamba_segment.Model':
+        trained_layers = [model.segment_readout.score[-1]]
+        if model.local_motion is not None:
+            trained_layers.append(model.local_motion.project)
+        if any(layer.weight.grad is None or not layer.weight.grad.ne(0).any().item() for layer in trained_layers):
+            raise RuntimeError('A new readout layer did not receive a nonzero training gradient.')
+        model.eval()
+        masked = data[:1].expand(2, -1, -1, -1, -1).clone()
+        masked[0, :, 20:70] = 0
+        masked[0, 6:, 19] = 0
+        masked[1] = 0
+        with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=config['amp']):
+            output = model(masked)
+        if not torch.isfinite(output).all().item():
+            raise RuntimeError('The new readout produced nonfinite logits on missing observations.')
+        print('CUDA readout passed partial and fully missing inputs.', flush=True)
     print(f'CUDA forward and backward passed for {tuple(data.shape)} on {torch.cuda.get_device_name(device)}.',
           flush=True)
 
@@ -177,14 +208,13 @@ def load_evaluation(config, checkpoint):
     import torch
 
     from feeders.feeder_ntu_frame300 import Feeder
-    from model.ctrgcn_mamba import Model
 
     device = torch.device('cuda', config['device'][0])
     torch.set_num_threads(config['cpu_threads'])
     torch.backends.cuda.matmul.allow_tf32 = config['fast']
     torch.backends.cudnn.allow_tf32 = config['fast']
     torch.backends.cudnn.benchmark = config['fast']
-    model = Model(**config['model_args']).to(device).eval()
+    model = configured_model(config).to(device).eval()
     model.load_state_dict(torch.load(checkpoint, map_location='cpu', weights_only=True), strict=True)
     feeder = Feeder(**config['test_feeder_args'])
     if len(feeder) != SPLIT_SIZES['test']:
@@ -212,7 +242,7 @@ def evaluate_top1(model, dataset, config, device):
     return 100 * hits.item() / total
 
 
-def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoint=None):
+def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoint=None, reference_windows=None):
     import numpy as np
     import torch
 
@@ -223,16 +253,23 @@ def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoi
     clean_only = not mask_all_copies and preset in ('clean-12', 'clean-18', 'continue-clean-20', 'rotate-clean-18')
     frame_counts = (0,) if clean_only else FRAME_COUNTS
     mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' or mask_all_copies else MASK_SEEDS
+    model_name = preset if preset in SEGMENT_PRESETS else 'ctrgcn_mamba_frame300'
+    fixed = {}
+    if reference_windows is not None:
+        with np.load(reference_windows, allow_pickle=False) as archive:
+            np.testing.assert_array_equal(archive['samples'], feeder.sample_name)
+            fixed = {name: archive[name] for name in archive.files if name != 'samples'}
     windows, rows = {}, []
     for count in frame_counts:
         for seed in (mask_seeds if count else (MASK_SEEDS[0],)):
-            starts = window_starts(len(feeder), count, seed)
-            windows[f'frames_{count}_seed_{seed}'] = starts
+            key = f'frames_{count}_seed_{seed}'
+            starts = fixed[key] if reference_windows is not None else window_starts(len(feeder), count, seed)
+            windows[key] = starts
             dataset = OccludedFrames(feeder, starts, count, mask_all_copies=mask_all_copies and count > 0)
             top1 = evaluate_top1(model, dataset, config, device)
             print(f'{count} frames, seed {seed if count else "clean"}: {top1:.3f}% ({len(feeder)} samples)',
                   flush=True)
-            rows.append(dict(model='ctrgcn_mamba_frame300', train_seed=config['seed'], frames=count,
+            rows.append(dict(model=model_name, train_seed=config['seed'], frames=count,
                              mask_seed=seed if count else '', top1=top1))
 
     if clean_only:
@@ -245,11 +282,12 @@ def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoi
         write_csv(temporary / 'summary.csv', run_rows)
         np.savez_compressed(temporary / 'windows.npz', samples=feeder.sample_name, **windows)
         artifacts = {name: digest(temporary / name) for name in ('per_mask.csv', 'summary.csv', 'windows.npz')}
+        provenance = {} if reference_windows is None else {'source_windows_sha256': digest(reference_windows)}
         json_write(temporary / 'baseline.json', dict(receipt, scores=run_rows[0], artifacts=artifacts,
                    aligned_frames=ALIGNED_FRAMES, occlusion_prefix=OCCLUSION_PREFIX, frame_counts=frame_counts,
                    mask_seeds=() if clean_only else mask_seeds, split='NTU60 X-Sub test', samples=len(feeder),
                    mask_policy='all_copies' if mask_all_copies else 'window_only',
-                   gpu=torch.cuda.get_device_name(device), torch_version=str(torch.__version__)))
+                   gpu=torch.cuda.get_device_name(device), torch_version=str(torch.__version__), **provenance))
         temporary.rename(report)
 
 
@@ -354,13 +392,39 @@ def run(args):
         check_archive(args.data)
         data_sha256 = digest(args.data)
         config = read_config(args, data_sha256=data_sha256)
+        reference_windows = None
+        if args.preset in SEGMENT_PRESETS:
+            from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS
+
+            baseline_args = SimpleNamespace(out=args.reference_run, data=args.data,
+                                            device=args.device, batch_size=None)
+            locked, locked_receipt, _, _ = load_completed_evaluation(baseline_args)
+            reference_report = args.reference_run / 'results_all_copies'
+            reference = verify_report(reference_report, locked_receipt)
+            if (reference['mask_policy'] != 'all_copies' or tuple(reference['frame_counts']) != FRAME_COUNTS
+                    or tuple(reference['mask_seeds']) != MASK_SEEDS[:1]):
+                raise ValueError(f'Expected all six baseline levels and their original windows in {reference_report}')
+            shared = dict(config, model=locked['model'], work_dir=locked['work_dir'],
+                          model_args={key: value for key, value in config['model_args'].items()
+                                      if key not in SEGMENT_PRESETS[args.preset]})
+            locked['train_feeder_args']['data_path'] = str(args.data)
+            if shared != locked:
+                raise ValueError('Candidate training configuration differs from the saved clean-18 recipe.')
+            reference_windows = reference_report / 'windows.npz'
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
         receipt = train(config, data_sha256, revision, preset=args.preset)
         report = args.out / 'results'
         if not report.exists():
-            evaluate(config, receipt, report, preset=args.preset)
-        verify_report(report, receipt)
-        print(f'Baseline fixed: {report / "baseline.json"}', flush=True)
+            if reference_windows is None:
+                evaluate(config, receipt, report, preset=args.preset)
+            else:
+                evaluate(config, receipt, report, preset=args.preset,
+                         mask_all_copies=True, reference_windows=reference_windows)
+        saved = verify_report(report, receipt)
+        if reference_windows is not None and saved['source_windows_sha256'] != digest(reference_windows):
+            raise ValueError(f'Candidate evaluation used different baseline windows: {report}')
+        outcome = 'Baseline fixed' if reference_windows is None else 'Candidate saved'
+        print(f'{outcome}: {report / "baseline.json"}', flush=True)
     if args.shutdown:
         os.sync()
         print('Checkpoint and evaluation verified. Requesting AutoDL shutdown.', flush=True)
@@ -371,6 +435,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
     parser.add_argument('--out', type=Path)
+    parser.add_argument('--reference-run', type=Path, default=CLEAN18_OUT,
+                        help='Saved clean-18 baseline and evaluation windows for the new readout presets')
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--batch-size', type=int, help='Override the training and evaluation batch size')
     presets = parser.add_mutually_exclusive_group()
@@ -384,6 +450,9 @@ def main():
                          help='Continue the saved clean-12 model through epoch 20 and evaluate clean Top-1')
     presets.add_argument('--rotate-clean-18', dest='preset', action='store_const', const='rotate-clean-18',
                          help='Fine-tune the saved clean-12 model with rotation for 6 epochs and evaluate clean Top-1')
+    for preset in SEGMENT_PRESETS:
+        presets.add_argument(f'--{preset}', dest='preset', action='store_const', const=preset,
+                             help='Train this readout variant under the frozen clean-18 recipe')
     parser.set_defaults(preset='standard')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
@@ -399,13 +468,18 @@ def main():
         parser.error('Device must be nonnegative and batch size must be positive.')
     if args.out is None:
         suffix = {'standard': '', 'one-hour': '_1h', 'clean-12': '_clean12', 'clean-18': '_clean18',
-                  'continue-clean-20': '_clean20_resume', 'rotate-clean-18': '_clean18_rotate'}[args.preset]
+                  'continue-clean-20': '_clean20_resume', 'rotate-clean-18': '_clean18_rotate'}
+        suffix = suffix.get(args.preset, '_' + args.preset.replace('-', '_'))
         args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + suffix)
     if args.smoke_only:
         smoke(read_config(args))
         return
     args.data = args.data.resolve(strict=True)
     args.out = args.out.resolve()
+    if args.preset in SEGMENT_PRESETS:
+        args.reference_run = args.reference_run.resolve(strict=True)
+        if args.out == args.reference_run:
+            parser.error('Use a separate output directory for the new readout model.')
     args.out.mkdir(parents=True, exist_ok=True)
 
     import fcntl

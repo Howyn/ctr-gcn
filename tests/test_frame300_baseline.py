@@ -1,9 +1,10 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import DEFAULT, patch
 
 import numpy as np
@@ -11,6 +12,7 @@ import torch
 
 from feeders.feeder_ntu_frame300 import FRAME_COUNTS, Feeder, OccludedFrames, frame_features, window_starts
 from model.mamba_frame_state import ScanInputs
+from model.ctrgcn_mamba_segment import Model as SegmentModel, SegmentReadout, VisibleLocalMotion
 from tools import run_frame300_baseline as baseline
 from tools import run_frame300_state_ablation as ablation
 
@@ -110,6 +112,46 @@ class Frame300FeatureTests(unittest.TestCase):
             np.testing.assert_array_equal(clean, frame_features(skeleton()))
             with self.assertRaisesRegex(ValueError, 'only available for training'):
                 Feeder(archive, split='test', rotation_radians=0.2)
+
+
+class SegmentReadoutTests(unittest.TestCase):
+    def test_full_candidate_preserves_initial_clean_readout_and_connects_both_layers(self):
+        fake_mamba = ModuleType('mamba_ssm')
+        fake_mamba.Mamba = lambda **_: torch.nn.Identity()
+        with patch.dict(sys.modules, {'mamba_ssm': fake_mamba}):
+            model = SegmentModel(use_local_motion=True, num_point=25, num_person=2, in_channels=9,
+                                 graph='graph.ntu_rgb_d.Graph', graph_args={'labeling_mode': 'spatial'})
+        data = torch.ones(1, 9, 40, 25, 2)
+        tokens = torch.randn(2, 10, model.fc.in_features)
+        expected = model.classify_tokens(tokens + model.temporal_norm(tokens), 2)
+        with patch.object(model, 'temporal_tokens', return_value=(tokens, 2)):
+            output = model(data)
+        torch.testing.assert_close(output, expected)
+        output.square().mean().backward()
+        self.assertTrue(model.segment_readout.score[-1].weight.grad.ne(0).any())
+        self.assertTrue(model.local_motion.project.weight.grad.ne(0).any())
+
+    def test_initial_readout_is_uniform_on_clean_tokens_and_ignores_hidden_features(self):
+        readout = SegmentReadout(1, segment_length=2)
+        tokens = torch.tensor([[[2.], [100.], [6.], [200.], [9.]]], requires_grad=True)
+        torch.testing.assert_close(readout(tokens, torch.ones(1, 5)), tokens.mean(dim=1))
+        torch.testing.assert_close(readout(tokens, torch.zeros(1, 5)), tokens.mean(dim=1))
+        output = readout(tokens, torch.tensor([[1., 0., 0.25, 0., 0.]]))
+        torch.testing.assert_close(output, torch.tensor([[2.8]]))
+        output.sum().backward()
+        self.assertTrue(torch.isfinite(tokens.grad).all())
+        self.assertTrue(torch.isfinite(readout.score[-1].weight.grad).all())
+
+    def test_local_motion_uses_only_adjacent_visible_tokens(self):
+        local = VisibleLocalMotion(1)
+        with torch.no_grad():
+            local.project.weight.fill_(1)
+        tokens = torch.tensor([[[0.], [100.], [1.], [3.]]], requires_grad=True)
+        refined = local(tokens, torch.tensor([[1., 0., 1., 1.]]))
+        torch.testing.assert_close(refined, torch.tensor([[[0.], [0.], [2.], [2.]]]))
+        refined.sum().backward()
+        self.assertEqual(tokens.grad[0, 1, 0].item(), 0)
+        self.assertTrue(torch.isfinite(local.project.weight.grad).all())
 
 
 class Frame300AblationTests(unittest.TestCase):
@@ -323,6 +365,43 @@ class Frame300ShutdownTests(unittest.TestCase):
 
 
 class Frame300BudgetTests(unittest.TestCase):
+    def test_segment_presets_change_only_architecture_against_clean18(self):
+        args = SimpleNamespace(out=Path('candidate'), data=Path('NTU60_CS.npz'),
+                               device=0, batch_size=None, preset='clean-18')
+        locked = baseline.read_config(args)
+        for preset, options in baseline.SEGMENT_PRESETS.items():
+            with self.subTest(preset=preset):
+                args.preset = preset
+                config = baseline.read_config(args)
+                expected = dict(locked, model='model.ctrgcn_mamba_segment.Model',
+                                model_args=dict(locked['model_args'], **options))
+                self.assertEqual(config, expected)
+
+    def test_readout_evaluation_uses_exact_reference_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            archive = out / 'ntu.npz'
+            xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+            np.savez(archive, x_test=xyz, y_test=[[1]])
+            feeder = Feeder(archive, split='test')
+            reference, report = out / 'reference.npz', out / 'candidate'
+            np.savez(reference, samples=feeder.sample_name,
+                     **{f'frames_{count}_seed_2026': [count // 10] for count in FRAME_COUNTS})
+            receipt = {'checkpoint': 'candidate.pt'}
+            with patch.object(baseline, 'load_evaluation', return_value=(None, feeder, None)), \
+                    patch.object(baseline, 'evaluate_top1', return_value=80) as evaluate, \
+                    patch.object(torch.cuda, 'get_device_name', return_value='test GPU'):
+                baseline.evaluate({'seed': 1}, receipt, report, preset='reliable-readout-local',
+                                  mask_all_copies=True, reference_windows=reference)
+            for count, call in zip(FRAME_COUNTS, evaluate.call_args_list):
+                dataset = call.args[1]
+                self.assertEqual(dataset.count, count)
+                self.assertEqual(dataset.starts[0], count // 10)
+                self.assertEqual(dataset.mask_all_copies, count > 0)
+            result = baseline.verify_report(report, receipt)
+            self.assertEqual(result['source_windows_sha256'], baseline.digest(reference))
+            self.assertEqual(result['scores']['model'], 'reliable-readout-local')
+
     def test_one_hour_changes_the_epoch_schedule_only(self):
         args = SimpleNamespace(out=Path('baseline'), data=Path('NTU60_CS.npz'),
                                device=0, batch_size=None, preset='standard')
