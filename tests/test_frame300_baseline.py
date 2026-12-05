@@ -122,9 +122,13 @@ class Frame300AblationTests(unittest.TestCase):
 
     def test_visibility_reports_paired_score_differences(self):
         self.check_report('visibility', [[0, 1]] * 4 + [[0, 0], [0, 1], [0, 0]], 'visibility_write.csv',
-                          '50,50.0,50.0,50.0,100.0,50.0,100.0,50.0,0.0')
+                          '50,50.0,50.0,50.0,100.0,50.0,100.0,50.0,0.0,1,0')
 
-    def check_report(self, experiment, predictions, report_name, expected_row):
+    def test_visibility_replication_saves_the_fresh_windows_and_calibrates_only_clean(self):
+        self.check_report('visibility', [[0, 1]] * 4 + [[0, 0], [0, 1], [0, 0]], 'visibility_write.csv',
+                          '50,50.0,50.0,50.0,100.0,50.0,100.0,50.0,0.0,1,0', seed=2027)
+
+    def check_report(self, experiment, predictions, report_name, expected_row, *, seed=2026):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
             source = out / 'results_all_copies'
@@ -136,7 +140,7 @@ class Frame300AblationTests(unittest.TestCase):
             counts = FRAME_COUNTS if experiment == 'factorial' else ablation.COUNTS
             starts = {f'frames_{count}_seed_2026': [count // 10, count // 5] for count in counts}
             np.savez(source / 'windows.npz', samples=feeder.sample_name, **starts)
-            args = SimpleNamespace(out=out, report=out / 'report', experiment=experiment)
+            args = SimpleNamespace(out=out, report=out / 'report', experiment=experiment, mask_seed=seed)
             receipt = dict(checkpoint_sha256='checkpoint', data_sha256='data', launch_config_sha256='config')
             metadata = dict(mask_policy='all_copies', frame_counts=counts,
                             artifacts={'windows.npz': baseline.digest(source / 'windows.npz')},
@@ -150,13 +154,20 @@ class Frame300AblationTests(unittest.TestCase):
                     patch.object(torch.cuda, 'get_device_name', return_value='test GPU'):
                 ablation.run(args)
             self.assertEqual(score.call_count, len(counts))
-            for count, call in zip(counts, score.call_args_list):
-                dataset = call.args[1]
-                self.assertTrue(dataset.mask_all_copies and dataset.include_missing)
-                np.testing.assert_array_equal(dataset.starts, starts[f'frames_{count}_seed_2026'])
+            with np.load(args.report / 'windows.npz') as evaluated:
+                for count, call in zip(counts, score.call_args_list):
+                    dataset = call.args[1]
+                    self.assertTrue(dataset.mask_all_copies and dataset.include_missing)
+                    expected = starts[f'frames_{count}_seed_2026'] if seed == 2026 else window_starts(2, count, seed)
+                    np.testing.assert_array_equal(dataset.starts, expected)
+                    np.testing.assert_array_equal(evaluated[f'frames_{count}_seed_{seed}'], expected)
             with np.load(args.report / 'predictions.npz') as saved:
                 np.testing.assert_array_equal(saved['frames_50'], predictions)
             self.assertIn(expected_row, (args.report / report_name).read_text(encoding='utf-8'))
+            report_metadata = json.loads((args.report / 'metadata.json').read_text(encoding='utf-8'))
+            self.assertEqual(report_metadata['mask_seed'], seed)
+            calibration_counts = [item['frames'] for item in report_metadata['native_calibration']]
+            self.assertEqual(calibration_counts, list(counts) if seed == 2026 else [0])
 
     def test_combination_pools_the_write_suppressed_residual(self):
         class SyntheticGap(list):

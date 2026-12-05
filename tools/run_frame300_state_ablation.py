@@ -13,7 +13,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from feeders.feeder_ntu_frame300 import FRAME_COUNTS, OccludedFrames
+from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS, OccludedFrames, window_starts
 from model.mamba_frame_state import (check_standard_scan, isolate_gap, prepare_scan, scan, token_mask,
                                      token_observation_fraction)
 from tools.autodl_shutdown import check_shutdown_command, digest, request_shutdown
@@ -23,7 +23,7 @@ from tools.run_frame_occlusion import write_csv
 
 
 COUNTS = (0, 30, 50)
-MASK_SEED = 2026
+MASK_SEED = MASK_SEEDS[0]
 STATE_RULES = ('standard', 'write_only', 'freeze', 'duration')
 VARIANTS = ('native', 'standard', 'mask_pool', *STATE_RULES[1:])
 FACTORIAL_VARIANTS = ('native', 'standard', 'mask_pool', 'write_only', 'mask_pool_write_only')
@@ -158,14 +158,18 @@ def factorial_effects(count, hits):
 
 def visibility_effects(count, hits):
     _, standard, mask_pool, known_write, observed_pool, hard, soft = 100 * hits.mean(axis=1)
+    hard_correct, soft_correct = hits[-2:]
     return dict(frames=count, standard_top1=standard, supplied_mask_pool_top1=mask_pool,
                 supplied_mask_write_top1=known_write, observed_pool_top1=observed_pool,
                 observed_hard_write_top1=hard, observed_soft_write_top1=soft,
-                soft_vs_hard_pp=soft - hard, soft_vs_observed_pool_pp=soft - observed_pool)
+                soft_vs_hard_pp=soft - hard, soft_vs_observed_pool_pp=soft - observed_pool,
+                soft_fixes_hard=int((soft_correct & ~hard_correct).sum()),
+                soft_breaks_hard=int((~soft_correct & hard_correct).sum()))
 
 
 def run(args):
     experiment = args.experiment
+    seed = args.mask_seed
     counts = FRAME_COUNTS if experiment == 'factorial' else COUNTS
     variants = EXPERIMENT_VARIANTS[experiment]
     config, receipt, _, checkpoint = load_completed_evaluation(args)
@@ -176,12 +180,15 @@ def run(args):
     model, feeder, device = load_evaluation(config, checkpoint)
     with np.load(source_report / 'windows.npz', allow_pickle=False) as windows:
         np.testing.assert_array_equal(windows['samples'], feeder.sample_name)
-        starts = {count: windows[f'frames_{count}_seed_{MASK_SEED}'] for count in counts}
+        if seed == MASK_SEED:
+            starts = {count: windows[f'frames_{count}_seed_{seed}'] for count in counts}
+        else:
+            starts = {count: window_starts(len(feeder), count, seed) for count in counts}
 
     rows, prediction_arrays, coverage_rows, drift_rows = [], {}, [], []
     calibration, effects = [], []
     for count in counts:
-        print(f'Evaluating {count} frames on {len(feeder)} test samples.', flush=True)
+        print(f'Evaluating {count} frames (mask seed {seed}) on {len(feeder)} test samples.', flush=True)
         dataset = OccludedFrames(feeder, starts[count], count, mask_all_copies=True, include_missing=True)
         prediction, coverage, recovery, people = evaluate_condition(
             model, dataset, config, device, experiment=experiment)
@@ -189,15 +196,16 @@ def run(args):
         coverage_rows.append(dict(frames=count, **coverage))
         hits = prediction == feeder.label[None, :]
         standard = hits[variants.index('standard')]
-        saved_native = source['scores'][f'frames_{count}']
-        reproduced_native = 100 * hits[0].mean()
-        calibration.append(dict(frames=count, saved_top1=saved_native, reproduced_top1=reproduced_native))
         for variant, correct in zip(variants, hits):
             rows.append(dict(frames=count, variant=variant, top1=100 * correct.mean(),
                              delta_vs_standard_pp=100 * (correct.mean() - standard.mean()),
                              corrected=int((correct & ~standard).sum()), lost=int((~correct & standard).sum())))
             print(f'  {variant}: {rows[-1]["top1"]:.3f}%', flush=True)
-        print(f'  Native minus saved baseline: {reproduced_native - saved_native:+.3f} pp.', flush=True)
+        if seed == MASK_SEED or count == 0:
+            saved_native = source['scores'][f'frames_{count}']
+            reproduced_native = 100 * hits[0].mean()
+            calibration.append(dict(frames=count, saved_top1=saved_native, reproduced_top1=reproduced_native))
+            print(f'  Native minus saved baseline: {reproduced_native - saved_native:+.3f} pp.', flush=True)
         if experiment == 'factorial':
             effects.append(factorial_effects(count, hits))
         elif experiment == 'visibility':
@@ -219,7 +227,9 @@ def run(args):
         write_csv(temp / analysis_file, drift_rows if experiment == 'state' else effects)
         np.savez_compressed(temp / 'predictions.npz', samples=feeder.sample_name, labels=feeder.label,
                             variants=variants, **prediction_arrays)
-        files = ('top1.csv', 'mask_coverage.csv', analysis_file, 'predictions.npz')
+        np.savez_compressed(temp / 'windows.npz', samples=feeder.sample_name,
+                            **{f'frames_{count}_seed_{seed}': values for count, values in starts.items()})
+        files = ('top1.csv', 'mask_coverage.csv', analysis_file, 'predictions.npz', 'windows.npz')
         details = {}
         if experiment == 'state':
             details.update(probe_interval=[PROBE_START, PROBE_END], probe_batches=PROBE_BATCHES)
@@ -231,7 +241,7 @@ def run(args):
                    launch_config_sha256=receipt['launch_config_sha256'], native_calibration=calibration,
                    experiment=experiment, scan_precision='fp32_no_tf32_matmul',
                    torch_version=str(torch.__version__), gpu=torch.cuda.get_device_name(device),
-                   windows_sha256=source['artifacts']['windows.npz'], frames=counts, mask_seed=MASK_SEED,
+                   source_windows_sha256=source['artifacts']['windows.npz'], frames=counts, mask_seed=seed,
                    mask_policy='all_copies', artifacts={name: digest(temp / name) for name in files}, **details))
         temp.rename(args.report)
     print(f'Saved verified input provenance and results in {args.report}', flush=True)
@@ -244,6 +254,8 @@ def main():
     parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--batch-size', type=int)
+    parser.add_argument('--mask-seed', type=int, choices=MASK_SEEDS, default=MASK_SEED,
+                        help='Use a fresh mask seed for the visibility-write replication')
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument('--pool-write-factorial', dest='experiment', action='store_const', const='factorial',
                             help='Compare masked pooling and write suppression separately and together at all frame counts')
@@ -254,9 +266,14 @@ def main():
     args = parser.parse_args()
     if args.device < 0 or (args.batch_size is not None and args.batch_size < 1):
         parser.error('Device must be nonnegative and batch size must be positive.')
+    if args.mask_seed != MASK_SEED and args.experiment != 'visibility':
+        parser.error('New mask seeds require --visibility-write.')
     args.out = args.out.resolve(strict=True)
     args.data = args.data.resolve(strict=True)
-    args.report = (args.report or args.out / REPORT_NAMES[args.experiment]).resolve()
+    report_name = REPORT_NAMES[args.experiment]
+    if args.mask_seed != MASK_SEED:
+        report_name = f'{report_name}_seed{args.mask_seed}'
+    args.report = (args.report or args.out / report_name).resolve()
     if args.report.exists():
         parser.error(f'Output already exists: {args.report}. Use --report for another evaluation.')
     args.report.parent.mkdir(parents=True, exist_ok=True)
