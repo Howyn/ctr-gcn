@@ -1,6 +1,7 @@
 """Test temporal state controls on the fixed NTU60 baseline without training."""
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sys
@@ -26,6 +27,19 @@ STATE_RULES = ('standard', 'write_only', 'freeze', 'duration')
 VARIANTS = ('native', 'standard', 'mask_pool', *STATE_RULES[1:])
 PROBE_START, PROBE_END, POST_GAP = 25, 33, 4
 PROBE_BATCHES = 4
+
+
+@contextmanager
+def controlled_scan_precision():
+    """Use full FP32 matmul without changing the baseline's AMP path."""
+    matmul = torch.backends.cuda.matmul
+    previous = matmul.allow_tf32
+    matmul.allow_tf32 = False
+    try:
+        with torch.autocast('cuda', enabled=False):
+            yield
+    finally:
+        matmul.allow_tf32 = previous
 
 
 def masked_pool(tokens, missing, people):
@@ -70,12 +84,13 @@ def evaluate_condition(model, dataset, config, device):
             missing = token_mask(frames_missing.to(device, non_blocking=True), tokens.shape[1], people)
             native = model.classify_tokens(tokens + mamba(model.temporal_norm(tokens)), people)
             rules = STATE_RULES[:1] if clean else STATE_RULES
-            with torch.autocast('cuda', enabled=False):
+            with controlled_scan_precision():
                 normalized = model.temporal_norm(tokens.float())
                 inputs = prepare_scan(mamba, normalized)
                 scanned = {rule: scan(mamba, inputs, missing, rule) for rule in rules}
                 if clean and batch_index == 0:
                     check_standard_scan(mamba, normalized, scanned['standard'])
+                    print('  Standard scan matched upstream Mamba with TF32 matmul disabled.', flush=True)
                 if clean and batch_index < PROBE_BATCHES:
                     active = data[:, :3].ne(0).any(dim=(1, 2, 3)).reshape(-1)
                     recovery += post_gap_drift(mamba, normalized, inputs, scanned['standard'], active)
@@ -156,6 +171,7 @@ def run(args):
         json_write(temp / 'metadata.json', dict(checkpoint=str(checkpoint),
                    checkpoint_sha256=receipt['checkpoint_sha256'], data_sha256=receipt['data_sha256'],
                    launch_config_sha256=receipt['launch_config_sha256'], native_calibration=calibration,
+                   scan_precision='fp32_no_tf32_matmul',
                    torch_version=str(torch.__version__), gpu=torch.cuda.get_device_name(device),
                    windows_sha256=source['artifacts']['windows.npz'], frames=COUNTS, mask_seed=MASK_SEED,
                    probe_interval=[PROBE_START, PROBE_END], probe_batches=PROBE_BATCHES,

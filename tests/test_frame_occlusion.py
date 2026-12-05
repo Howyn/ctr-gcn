@@ -14,11 +14,11 @@ import yaml
 
 from feeders.feeder_ntu import Feeder
 from feeders.frame_occlusion import effective_lengths, make_windows, mask_and_resize
-from model.mamba_frame_state import ScanInputs, check_standard_scan, isolate_gap, scan, token_mask
+from model.mamba_frame_state import ScanInputs, check_standard_scan, isolate_gap, prepare_scan, scan, token_mask
 from model.st_gcn_joint import Model
 from tools import run_frame_occlusion
 from tools.run_frame_occlusion import summarize
-from tools.run_frame300_state_ablation import masked_pool
+from tools.run_frame300_state_ablation import controlled_scan_precision, masked_pool
 
 
 class FrameProtocolTests(unittest.TestCase):
@@ -114,6 +114,42 @@ class HistoricalRunTests(unittest.TestCase):
 
 
 class StateUpdateTests(unittest.TestCase):
+    def test_prepare_scan_uses_time_contiguous_upstream_projection_layout(self):
+        batch, length, model_dim, inner = 3, 5, 4, 6
+        mamba = SimpleNamespace(in_proj=torch.nn.Linear(model_dim, 2 * inner),
+                                conv1d=torch.nn.Conv1d(inner, inner, 3, groups=inner),
+                                x_proj=torch.nn.Linear(inner, 5, bias=False),
+                                dt_proj=torch.nn.Linear(1, inner),
+                                dt_rank=1, d_state=2, activation='silu')
+        tokens = torch.randn(batch, length, model_dim)
+        conv = ModuleType('causal_conv1d')
+        conv.causal_conv1d_fn = lambda *, x, **kwargs: x
+        with patch.dict(sys.modules, {conv.__name__: conv}):
+            inputs = prepare_scan(mamba, tokens)
+        source, gate = mamba.in_proj(tokens).transpose(1, 2).chunk(2, dim=1)
+        step, write, read = mamba.x_proj(source.transpose(1, 2)).split((1, 2, 2), dim=-1)
+        torch.testing.assert_close(inputs.current, source)
+        torch.testing.assert_close(inputs.gate, gate)
+        torch.testing.assert_close(inputs.step_logits, (mamba.dt_proj(step) - mamba.dt_proj.bias).transpose(1, 2))
+        torch.testing.assert_close(inputs.write, write.transpose(1, 2))
+        torch.testing.assert_close(inputs.read, read.transpose(1, 2))
+        for field in (inputs.current, inputs.gate, inputs.step_logits):
+            self.assertEqual(field.stride(), (length, batch * length, 1))
+
+    def test_scan_precision_disables_tf32_and_restores_it_even_after_failure(self):
+        matmul = torch.backends.cuda.matmul
+        previous = matmul.allow_tf32
+        try:
+            matmul.allow_tf32 = True
+            with controlled_scan_precision():
+                self.assertFalse(matmul.allow_tf32)
+            self.assertTrue(matmul.allow_tf32)
+            with self.assertRaisesRegex(RuntimeError, 'failing check'), controlled_scan_precision():
+                raise RuntimeError('failing check')
+            self.assertTrue(matmul.allow_tf32)
+        finally:
+            matmul.allow_tf32 = previous
+
     def test_write_only_freeze_and_duration_change_only_the_masked_recurrence(self):
         fake_kernel = ModuleType('mamba_ssm.ops.selective_scan_interface')
         calls = []

@@ -31,14 +31,20 @@ def missing_run_length(missing):
 def prepare_scan(mamba, tokens):
     from causal_conv1d import causal_conv1d_fn
 
-    source, gate = mamba.in_proj(tokens).transpose(1, 2).contiguous().chunk(2, dim=1)
-    current = causal_conv1d_fn(x=source.contiguous(), weight=mamba.conv1d.weight[:, 0, :],
+    # Match the projection order and strides of the upstream unfused forward.
+    batch, length, _ = tokens.shape
+    projected_input = mamba.in_proj.weight @ tokens.flatten(0, 1).t()
+    if mamba.in_proj.bias is not None:
+        projected_input = projected_input + mamba.in_proj.bias.to(projected_input.dtype)[:, None]
+    source, gate = projected_input.unflatten(1, (batch, length)).transpose(0, 1).chunk(2, dim=1)
+    current = causal_conv1d_fn(x=source, weight=mamba.conv1d.weight[:, 0, :],
                                bias=mamba.conv1d.bias, activation=mamba.activation)
-    projected = mamba.x_proj(current.transpose(1, 2))
+    projected = mamba.x_proj(current.transpose(1, 2).flatten(0, 1))
     step, write, read = projected.split((mamba.dt_rank, mamba.d_state, mamba.d_state), dim=-1)
-    step_logits = F.linear(step, mamba.dt_proj.weight)
-    return ScanInputs(current, step_logits.transpose(1, 2), write.transpose(1, 2),
-                      read.transpose(1, 2), gate)
+    step_logits = (mamba.dt_proj.weight @ step.t()).unflatten(1, (batch, length)).transpose(0, 1)
+    write = write.unflatten(0, (batch, length)).transpose(1, 2).contiguous()
+    read = read.unflatten(0, (batch, length)).transpose(1, 2).contiguous()
+    return ScanInputs(current, step_logits, write, read, gate)
 
 
 def scan(mamba, inputs, missing, rule):
@@ -62,8 +68,8 @@ def scan(mamba, inputs, missing, rule):
         elif rule != 'write_only':
             raise ValueError(f'Unknown state update rule: {rule}')
     output = selective_scan_fn(
-        current.contiguous(), step_logits.contiguous(), -mamba.A_log.float().exp(),
-        write.contiguous(), read.contiguous(), D=mamba.D.float(), z=gate.contiguous(),
+        current, step_logits, -mamba.A_log.float().exp(),
+        write, read, D=mamba.D.float(), z=gate,
         delta_bias=bias, delta_softplus=True,
     )
     return mamba.out_proj(output.transpose(1, 2))
