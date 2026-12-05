@@ -1,6 +1,7 @@
 """Train one clean NTU60 X-Sub baseline, evaluate frame occlusion, and optionally shut down AutoDL."""
 
 import argparse
+import csv
 import json
 import os
 from pathlib import Path
@@ -141,12 +142,10 @@ def train(config, data_sha256, revision, *, one_hour):
     return receipt
 
 
-def evaluate(config, receipt, report, *, one_hour):
-    import numpy as np
+def load_evaluation(config, checkpoint):
     import torch
 
-    from feeders.feeder_ntu_frame300 import (ALIGNED_FRAMES, FRAME_COUNTS, MASK_SEEDS, OCCLUSION_PREFIX,
-                                            Feeder, OccludedFrames, window_starts)
+    from feeders.feeder_ntu_frame300 import Feeder
     from model.ctrgcn_mamba import Model
 
     device = torch.device('cuda', config['device'][0])
@@ -155,34 +154,50 @@ def evaluate(config, receipt, report, *, one_hour):
     torch.backends.cudnn.allow_tf32 = config['fast']
     torch.backends.cudnn.benchmark = config['fast']
     model = Model(**config['model_args']).to(device).eval()
-    model.load_state_dict(torch.load(receipt['checkpoint'], map_location='cpu', weights_only=True), strict=True)
+    model.load_state_dict(torch.load(checkpoint, map_location='cpu', weights_only=True), strict=True)
     feeder = Feeder(**config['test_feeder_args'])
     if len(feeder) != SPLIT_SIZES['test']:
         raise ValueError('Expected the complete NTU60 X-Sub test split.')
+    return model, feeder, device
 
+
+def evaluate_top1(model, dataset, config, device):
+    import torch
+
+    loader = torch.utils.data.DataLoader(dataset, batch_size=config['test_batch_size'], shuffle=False,
+                                         num_workers=config['num_worker'], pin_memory=True)
+    hits = torch.zeros((), dtype=torch.long, device=device)
+    finite = torch.ones((), dtype=torch.bool, device=device)
+    total = 0
+    with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=config['amp']):
+        for data, target, _ in loader:
+            logits = model(data.to(device, non_blocking=True))
+            target = target.to(device, non_blocking=True)
+            finite &= torch.isfinite(logits).all()
+            hits += (logits.argmax(1) == target).sum()
+            total += len(target)
+    if total != len(dataset) or not finite.item():
+        raise RuntimeError(f'Incomplete evaluation or non-finite logits for {dataset.count} frames.')
+    return 100 * hits.item() / total
+
+
+def evaluate(config, receipt, report, *, one_hour):
+    import numpy as np
+    import torch
+
+    from feeders.feeder_ntu_frame300 import (ALIGNED_FRAMES, FRAME_COUNTS, MASK_SEEDS, OCCLUSION_PREFIX,
+                                            OccludedFrames, window_starts)
+
+    model, feeder, device = load_evaluation(config, receipt['checkpoint'])
     mask_seeds = MASK_SEEDS[:1] if one_hour else MASK_SEEDS
     windows, rows = {}, []
     for count in FRAME_COUNTS:
         for seed in (mask_seeds if count else mask_seeds[:1]):
             starts = window_starts(len(feeder), count, seed)
             windows[f'frames_{count}_seed_{seed}'] = starts
-            loader = torch.utils.data.DataLoader(OccludedFrames(feeder, starts, count),
-                                                 batch_size=config['test_batch_size'], shuffle=False,
-                                                 num_workers=config['num_worker'], pin_memory=True)
-            hits = torch.zeros((), dtype=torch.long, device=device)
-            finite = torch.ones((), dtype=torch.bool, device=device)
-            total = 0
-            with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=config['amp']):
-                for data, target, _ in loader:
-                    logits = model(data.to(device, non_blocking=True))
-                    target = target.to(device, non_blocking=True)
-                    finite &= torch.isfinite(logits).all()
-                    hits += (logits.argmax(1) == target).sum()
-                    total += len(target)
-            if total != len(feeder) or not finite.item():
-                raise RuntimeError(f'Incomplete evaluation or non-finite logits for {count} frames, seed {seed}.')
-            top1 = 100 * hits.item() / total
-            print(f'{count} frames, seed {seed if count else "clean"}: {top1:.3f}% ({total} samples)', flush=True)
+            top1 = evaluate_top1(model, OccludedFrames(feeder, starts, count), config, device)
+            print(f'{count} frames, seed {seed if count else "clean"}: {top1:.3f}% ({len(feeder)} samples)',
+                  flush=True)
             rows.append(dict(model='ctrgcn_mamba_frame300', train_seed=config['seed'], frames=count,
                              mask_seed=seed if count else '', top1=top1))
 
@@ -207,20 +222,68 @@ def verify_report(report, receipt):
     for name in ('per_mask.csv', 'summary.csv', 'windows.npz'):
         if digest(report / name) != metadata['artifacts'][name]:
             raise ValueError(f'Evaluation artifact was changed: {report / name}')
+    return metadata
+
+
+def audit_frame_copies(args):
+    import numpy as np
+    import yaml
+
+    from feeders.feeder_ntu_frame300 import MASK_SEEDS, OccludedFrames
+
+    train_dir = args.out / 'train'
+    report = args.out / 'results'
+    snapshot = train_dir / 'launch.yaml'
+    receipt = json.loads((train_dir / 'completed.json').read_text(encoding='utf-8'))
+    metadata = verify_report(report, receipt)
+    checkpoint = train_dir / Path(receipt['checkpoint']).name
+    for path, key in ((snapshot, 'launch_config_sha256'), (args.data, 'data_sha256'),
+                      (checkpoint, 'checkpoint_sha256')):
+        if digest(path) != receipt[key]:
+            raise ValueError(f'The audit requires the original evaluation inputs: {path}')
+
+    config = yaml.safe_load(snapshot.read_text(encoding='utf-8'))
+    config['device'] = [args.device]
+    config['test_feeder_args']['data_path'] = str(args.data)
+    if args.batch_size is not None:
+        config['test_batch_size'] = args.batch_size
+
+    count, seed = 50, MASK_SEEDS[0]
+    with (report / 'per_mask.csv').open(encoding='utf-8', newline='') as stream:
+        original = next(float(row['top1']) for row in csv.DictReader(stream)
+                        if row['frames'] == str(count) and row['mask_seed'] == str(seed))
+    model, feeder, device = load_evaluation(config, checkpoint)
+    with np.load(report / 'windows.npz') as windows:
+        np.testing.assert_array_equal(windows['samples'], feeder.sample_name)
+        starts = windows[f'frames_{count}_seed_{seed}']
+
+    print(f'Auditing the saved {count}-frame windows on {len(feeder)} test samples.', flush=True)
+    dataset = OccludedFrames(feeder, starts, count, mask_all_copies=True)
+    masked = evaluate_top1(model, dataset, config, device)
+    output = args.out / 'audit_frame_copies_50.json'
+    json_write(output, dict(checkpoint=str(checkpoint), checkpoint_sha256=receipt['checkpoint_sha256'],
+                            data_sha256=receipt['data_sha256'], windows_sha256=metadata['artifacts']['windows.npz'],
+                            frames=count, mask_seed=seed, samples=len(feeder), clean_top1=metadata['scores']['frames_0'],
+                            window_only_top1=original, all_copies_top1=masked, drop_pp=original - masked))
+    print(f'50 frames: window only {original:.3f}%; all copies {masked:.3f}%; '
+          f'drop {original - masked:+.3f} pp. Saved {output}', flush=True)
 
 
 def run(args):
-    config = read_config(args)
     if args.shutdown:
         check_shutdown_command(SHUTDOWN)
-    check_archive(args.data)
-    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    receipt = train(config, digest(args.data), revision, one_hour=args.one_hour)
-    report = args.out / 'results'
-    if not report.exists():
-        evaluate(config, receipt, report, one_hour=args.one_hour)
-    verify_report(report, receipt)
-    print(f'Baseline fixed: {report / "baseline.json"}', flush=True)
+    if args.audit_frame_copies:
+        audit_frame_copies(args)
+    else:
+        config = read_config(args)
+        check_archive(args.data)
+        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        receipt = train(config, digest(args.data), revision, one_hour=args.one_hour)
+        report = args.out / 'results'
+        if not report.exists():
+            evaluate(config, receipt, report, one_hour=args.one_hour)
+        verify_report(report, receipt)
+        print(f'Baseline fixed: {report / "baseline.json"}', flush=True)
     if args.shutdown:
         os.sync()
         print('Checkpoint and evaluation verified. Requesting AutoDL shutdown.', flush=True)
@@ -235,7 +298,10 @@ def main():
     parser.add_argument('--batch-size', type=int, help='Override the training and evaluation batch size')
     parser.add_argument('--one-hour', action='store_true',
                         help='Train for 7 epochs and use one fixed mask seed per occlusion length')
-    parser.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
+    mode.add_argument('--audit-frame-copies', action='store_true',
+                      help='Replay a completed run at 50 frames while masking all repeated copies')
     parser.add_argument('--shutdown', action='store_true', help='Power off only after verifying saved results')
     args = parser.parse_args()
     if not sys.platform.startswith('linux'):

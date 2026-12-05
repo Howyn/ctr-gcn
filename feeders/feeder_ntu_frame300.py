@@ -21,7 +21,7 @@ def window_starts(samples, count, seed):
     return np.random.default_rng(seed).integers(0, OCCLUSION_PREFIX - count + 1, size=samples)
 
 
-def frame_features(raw, start=0, count=0):
+def frame_features(raw, start=0, count=0, *, mask_all_copies=False):
     """Repeat XYZ to 300 frames, mask a window, then derive relative XYZ and motion."""
     if count not in FRAME_COUNTS or not 0 <= start <= OCCLUSION_PREFIX - count:
         raise ValueError(f'Invalid frame window: start={start}, count={count}')
@@ -34,7 +34,10 @@ def frame_features(raw, start=0, count=0):
         raise ValueError('Empty NTU skeleton sequence')
     source = np.arange(ALIGNED_FRAMES) % (frames[-1] + 1)
     visible = observed[source]
-    visible[start:start + count] = False
+    if mask_all_copies:
+        visible[np.isin(source, source[start:start + count])] = False
+    else:
+        visible[start:start + count] = False
 
     features = np.empty((9, ALIGNED_FRAMES, raw.shape[2], raw.shape[3]), dtype=np.float32)
     xyz, relative, motion = features[:3], features[3:6], features[6:]
@@ -54,18 +57,21 @@ class Feeder(JointFeeder):
     def __getitem__(self, index):
         return self.window_sample(index, 0, 0)
 
-    def window_sample(self, index, start, count):
-        return frame_features(self.raw_sample(index), start, count), self.label[index], index
+    def window_sample(self, index, start, count, *, mask_all_copies=False):
+        data = frame_features(self.raw_sample(index), start, count, mask_all_copies=mask_all_copies)
+        return data, self.label[index], index
 
 
 class OccludedFrames(Dataset):
-    def __init__(self, feeder, starts, count):
+    def __init__(self, feeder, starts, count, *, mask_all_copies=False):
         self.feeder = feeder
         self.starts = starts
         self.count = count
+        self.mask_all_copies = mask_all_copies
 
     def __len__(self):
         return len(self.feeder)
 
     def __getitem__(self, index):
-        return self.feeder.window_sample(index, self.starts[index], self.count)
+        return self.feeder.window_sample(index, self.starts[index], self.count,
+                                         mask_all_copies=self.mask_all_copies)

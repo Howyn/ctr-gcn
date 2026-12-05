@@ -50,6 +50,16 @@ class Frame300FeatureTests(unittest.TestCase):
         np.testing.assert_array_equal(features[6:, 9, :, 1], 0)
         np.testing.assert_array_equal(features[6:, 3, :, 1], 1)
 
+    def test_audit_masks_every_copy_with_a_window_crossing_the_repeat_boundary(self):
+        raw = skeleton()
+        observed = frame_features(raw, 8, 10, mask_all_copies=True)
+        visible = np.isin(np.arange(300) % 12, [6, 7])
+        original = frame_features(raw)
+        np.testing.assert_array_equal(observed[:, ~visible], 0)
+        np.testing.assert_array_equal(observed[:6, visible], original[:6, visible])
+        np.testing.assert_array_equal(observed[6:, 7::12], 0)
+        np.testing.assert_array_equal(observed[6:, 6::12], original[6:, 6::12])
+
     def test_all_window_lengths_are_reproducible_and_fit_in_first_100_frames(self):
         for count in FRAME_COUNTS:
             starts = window_starts(100, count, 2026)
@@ -67,6 +77,8 @@ class Frame300FeatureTests(unittest.TestCase):
             clean = OccludedFrames(test, window_starts(1, 0, 2026), 0)
             np.testing.assert_array_equal(train[0][0], clean[0][0])
             self.assertEqual((train[0][1], clean[0][1]), (1, 0))
+            audit = OccludedFrames(test, [8], 10, mask_all_copies=True)
+            np.testing.assert_array_equal(audit[0][0], frame_features(skeleton(), 8, 10, mask_all_copies=True))
 
 
 class Frame300ShutdownTests(unittest.TestCase):
@@ -87,7 +99,8 @@ class Frame300ShutdownTests(unittest.TestCase):
     def test_shutdown_runs_only_after_training_and_report_verification(self):
         for failing_stage in ('train', 'evaluate', 'verify_report', None):
             with self.subTest(failing_stage=failing_stage), tempfile.TemporaryDirectory() as directory:
-                args = SimpleNamespace(data=Path('data.npz'), out=Path(directory), shutdown=True, one_hour=True)
+                args = SimpleNamespace(data=Path('data.npz'), out=Path(directory), shutdown=True, one_hour=True,
+                                       audit_frame_copies=False)
                 with patch.multiple(baseline, **{name: DEFAULT for name in (
                         'read_config', 'check_shutdown_command', 'check_archive', 'digest', 'train',
                         'evaluate', 'verify_report', 'request_shutdown')}) as stages, \
@@ -105,6 +118,13 @@ class Frame300ShutdownTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, failing_stage):
                             baseline.run(args)
                         stages['request_shutdown'].assert_not_called()
+
+    def test_audit_does_not_enter_the_training_workflow(self):
+        args = SimpleNamespace(audit_frame_copies=True, shutdown=False)
+        with patch.object(baseline, 'audit_frame_copies') as audit, patch.object(baseline, 'train') as train:
+            baseline.run(args)
+        audit.assert_called_once_with(args)
+        train.assert_not_called()
 
 
 class Frame300BudgetTests(unittest.TestCase):
