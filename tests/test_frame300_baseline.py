@@ -14,6 +14,7 @@ from feeders.feeder_ntu_frame300 import FRAME_COUNTS, Feeder, OccludedFrames, fr
 from model.mamba_frame_state import ScanInputs
 from model.ctrgcn_mamba_segment import Model as SegmentModel, SegmentReadout, VisibleLocalMotion
 from tools import run_frame300_baseline as baseline
+from tools import run_frame300_readout_replication as replication
 from tools import run_frame300_state_ablation as ablation
 from tools.watch_frame300_readout import verified_readout_results
 
@@ -116,6 +117,35 @@ class Frame300FeatureTests(unittest.TestCase):
 
 
 class SegmentReadoutTests(unittest.TestCase):
+    def test_replication_reuses_windows_and_averages_only_new_seeds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            archive = folder / 'ntu.npz'
+            xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+            np.savez(archive, x_test=xyz, y_test=[[1]])
+            feeder = Feeder(archive, split='test')
+            args = SimpleNamespace(out=folder / 'results', data=archive, device=0)
+            saved = []
+            for name in replication.RUNS:
+                config = dict(model='model.ctrgcn_mamba_segment.Model', work_dir=name, seed=1, model_args={
+                    'use_reliability': name == 'reliable-readout', 'use_local_motion': False})
+                metadata = dict(scores={'model': name, 'frames_40': 90., 'frames_50': 80.},
+                                mask_policy='all_copies', mask_seeds=[2026], source_windows_sha256='windows')
+                saved.append((config, {'epoch': 18}, metadata, f'{name}.pt'))
+            with patch.object(replication, 'load_completed_evaluation', side_effect=saved), \
+                    patch.object(replication, 'load_evaluation', return_value=(None, feeder, None)), \
+                    patch.object(replication, 'evaluate_top1', side_effect=[40., 42., 25., 27., 41., 43., 28., 29.]) as score:
+                replication.run(args)
+            self.assertEqual(score.call_count, 8)
+            for plain, reliable in zip(score.call_args_list[:4], score.call_args_list[4:]):
+                first, second = plain.args[1], reliable.args[1]
+                self.assertTrue(first.mask_all_copies and second.mask_all_copies)
+                self.assertEqual(first.count, second.count)
+                np.testing.assert_array_equal(first.starts, second.starts)
+            rows = (args.out / 'mean_new_seeds.csv').read_text(encoding='utf-8')
+            self.assertIn('40,41.0,42.0,1.0', rows)
+            self.assertIn('50,26.0,28.5,2.5', rows)
+
     def test_full_candidate_preserves_initial_clean_readout_and_connects_both_layers(self):
         fake_mamba = ModuleType('mamba_ssm')
         fake_mamba.Mamba = lambda **_: torch.nn.Identity()
