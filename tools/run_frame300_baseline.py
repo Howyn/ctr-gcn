@@ -41,6 +41,8 @@ def read_config(args, *, data_sha256=None):
         config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
     elif args.preset == 'clean-12':
         config.update(num_epoch=12, warm_up_epoch=1, step=[7, 10])
+    elif args.preset == 'clean-24':
+        config.update(num_epoch=24, warm_up_epoch=1, step=[13, 20])
     elif args.preset == 'clean-18' or args.preset in SEGMENT_PRESETS:
         config.update(num_epoch=18, warm_up_epoch=1, step=[10, 15])
         if args.preset in SEGMENT_PRESETS:
@@ -250,7 +252,8 @@ def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoi
                                             OccludedFrames, window_starts)
 
     model, feeder, device = load_evaluation(config, checkpoint or receipt['checkpoint'])
-    clean_only = not mask_all_copies and preset in ('clean-12', 'clean-18', 'continue-clean-20', 'rotate-clean-18')
+    clean_only = not mask_all_copies and preset in (
+        'clean-12', 'clean-18', 'clean-24', 'continue-clean-20', 'rotate-clean-18')
     frame_counts = (0,) if clean_only else FRAME_COUNTS
     mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' or mask_all_copies else MASK_SEEDS
     model_name = preset if preset in SEGMENT_PRESETS else 'ctrgcn_mamba_frame300'
@@ -446,6 +449,8 @@ def main():
                          help='Train from scratch for 12 epochs and evaluate only clean Top-1')
     presets.add_argument('--clean-18', dest='preset', action='store_const', const='clean-18',
                          help='Train from scratch for 18 epochs and evaluate only clean Top-1')
+    presets.add_argument('--clean-24', dest='preset', action='store_const', const='clean-24',
+                         help='Train the standard baseline from scratch for 24 epochs and evaluate only clean Top-1')
     presets.add_argument('--continue-clean-20', dest='preset', action='store_const', const='continue-clean-20',
                          help='Continue the saved clean-12 model through epoch 20 and evaluate clean Top-1')
     presets.add_argument('--rotate-clean-18', dest='preset', action='store_const', const='rotate-clean-18',
@@ -468,6 +473,7 @@ def main():
         parser.error('Device must be nonnegative and batch size must be positive.')
     if args.out is None:
         suffix = {'standard': '', 'one-hour': '_1h', 'clean-12': '_clean12', 'clean-18': '_clean18',
+                  'clean-24': '_clean24',
                   'continue-clean-20': '_clean20_resume', 'rotate-clean-18': '_clean18_rotate'}
         suffix = suffix.get(args.preset, '_' + args.preset.replace('-', '_'))
         args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + suffix)

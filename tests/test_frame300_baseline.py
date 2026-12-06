@@ -444,7 +444,7 @@ class Frame300BudgetTests(unittest.TestCase):
         args = SimpleNamespace(out=Path('baseline'), data=Path('NTU60_CS.npz'),
                                device=0, batch_size=None, preset='standard')
         standard = baseline.read_config(args)
-        for epochs, steps in ((12, [7, 10]), (18, [10, 15])):
+        for epochs, steps in ((12, [7, 10]), (18, [10, 15]), (24, [13, 20])):
             with self.subTest(epochs=epochs):
                 args.preset = f'clean-{epochs}'
                 clean = baseline.read_config(args)
@@ -485,6 +485,12 @@ class Frame300BudgetTests(unittest.TestCase):
                     baseline.read_config(args, data_sha256='ntu')
 
     def test_clean18_only_evaluates_zero_frames_and_writes_a_verified_report(self):
+        self.check_clean_only_evaluation(18)
+
+    def test_clean24_only_evaluates_zero_frames_and_writes_a_verified_report(self):
+        self.check_clean_only_evaluation(24)
+
+    def check_clean_only_evaluation(self, epochs):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
             archive = out / 'ntu.npz'
@@ -492,11 +498,11 @@ class Frame300BudgetTests(unittest.TestCase):
             np.savez(archive, x_test=xyz, y_test=[[1]])
             feeder = Feeder(archive, split='test')
             report = out / 'results'
-            receipt = {'checkpoint': 'runs-18-22536.pt', 'epoch': 18}
+            receipt = {'checkpoint': f'runs-{epochs}-final.pt', 'epoch': epochs}
             with patch.object(baseline, 'load_evaluation', return_value=(None, feeder, None)), \
                     patch.object(baseline, 'evaluate_top1', return_value=85.5) as score, \
                     patch('torch.cuda.get_device_name', return_value='test GPU'):
-                baseline.evaluate({'seed': 1}, receipt, report, preset='clean-18')
+                baseline.evaluate({'seed': 1}, receipt, report, preset=f'clean-{epochs}')
             score.assert_called_once()
             self.assertEqual(score.call_args.args[1].count, 0)
             result = baseline.verify_report(report, receipt)
