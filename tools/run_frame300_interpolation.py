@@ -31,10 +31,13 @@ def run(args):
     seed = MASK_SEEDS[0]
     windows = None
     runs, checkpoints, window_digests = {}, {}, {}
+    print(f'Checking the SHA-256 of {args.data} ({args.data.stat().st_size / 1024**3:.2f} GiB).', flush=True)
+    data_sha256 = digest(args.data, show_progress=True)
+    print('Data checksum computed. Checking the saved models and occlusion windows.', flush=True)
     for selection in dict.fromkeys(args.models):
         name, path, saved_report = RUNS[selection]
         spec = SimpleNamespace(out=path, data=args.data, device=args.device, batch_size=None)
-        config, receipt, _, checkpoint = load_completed_evaluation(spec)
+        config, receipt, _, checkpoint = load_completed_evaluation(spec, data_sha256=data_sha256)
         report = path / saved_report
         metadata = verify_all_copies_report(report, receipt)
         if (receipt['epoch'] != 24 or config['num_epoch'] != 24 or config['model_args']['in_channels'] != 9
@@ -55,6 +58,7 @@ def run(args):
 
     rows = []
     for name, (config, checkpoint, scores) in runs.items():
+        print(f'Loading checkpoint and test data for {name}.', flush=True)
         model, feeder, device = load_evaluation(config, checkpoint)
         np.testing.assert_array_equal(windows['samples'], feeder.sample_name)
         include_observed = config['model_args'].get('use_reliability', False)
@@ -63,7 +67,8 @@ def run(args):
             key = f'frames_{count}'
             dataset = InterpolatedFrames(feeder, windows[f'{key}_seed_{seed}'], count,
                                          include_observed=include_observed)
-            top1 = evaluate_top1(model, dataset, config, device)
+            print(f'  {count} frames:', flush=True)
+            top1 = evaluate_top1(model, dataset, config, device, show_progress=True)
             delta = top1 - scores[key]
             print(f'  {count} frames: {top1:.3f}% ({delta:+.3f} pp from the saved result)', flush=True)
             rows.append(dict(model=name, train_seed=config['seed'], frames=count,

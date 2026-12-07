@@ -152,11 +152,21 @@ def atomic_copy(source, destination):
         temporary_path.unlink(missing_ok=True)
 
 
-def digest(path):
+def digest(path, *, show_progress=False):
+    path = Path(path)
     checksum = hashlib.sha256()
-    with Path(path).open('rb') as stream:
+    with path.open('rb') as stream:
+        total = path.stat().st_size if show_progress else 0
+        processed = 0
+        interval = max(1, (total + 3) // 4)
+        next_report = interval
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             checksum.update(chunk)
+            if total:
+                processed += len(chunk)
+                if processed >= next_report or processed == total:
+                    print(f'  SHA-256: {100 * processed / total:.0f}%', flush=True)
+                    next_report = processed + interval
     return checksum.hexdigest()
 
 

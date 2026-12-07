@@ -235,16 +235,18 @@ def load_evaluation(config, checkpoint):
     return model, feeder, device
 
 
-def evaluate_top1(model, dataset, config, device):
+def evaluate_top1(model, dataset, config, device, *, show_progress=False):
     import torch
 
     loader = torch.utils.data.DataLoader(dataset, batch_size=config['test_batch_size'], shuffle=False,
                                          num_workers=config['num_worker'], pin_memory=True)
+    batches = len(loader)
+    progress_interval = max(1, (batches + 3) // 4)
     hits = torch.zeros((), dtype=torch.long, device=device)
     finite = torch.ones((), dtype=torch.bool, device=device)
     total = 0
     with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=config['amp']):
-        for data, target, _, *observations in loader:
+        for batch, (data, target, _, *observations) in enumerate(loader, start=1):
             data = data.to(device, non_blocking=True)
             if observations:
                 logits = model(data, observed=observations[0].to(device, non_blocking=True))
@@ -254,6 +256,8 @@ def evaluate_top1(model, dataset, config, device):
             finite &= torch.isfinite(logits).all()
             hits += (logits.argmax(1) == target).sum()
             total += len(target)
+            if show_progress and (batch % progress_interval == 0 or batch == batches):
+                print(f'    {total}/{len(dataset)} samples', flush=True)
     if total != len(dataset) or not finite.item():
         raise RuntimeError(f'Incomplete evaluation or non-finite logits for {dataset.count} frames.')
     return 100 * hits.item() / total
@@ -329,7 +333,7 @@ def verify_all_copies_report(report, receipt):
     return metadata
 
 
-def load_completed_evaluation(args):
+def load_completed_evaluation(args, *, data_sha256=None):
     import yaml
 
     train_dir = args.out / 'train'
@@ -338,10 +342,12 @@ def load_completed_evaluation(args):
     receipt = json.loads((train_dir / 'completed.json').read_text(encoding='utf-8'))
     metadata = verify_report(report, receipt)
     checkpoint = train_dir / Path(receipt['checkpoint']).name
-    for path, key in ((snapshot, 'launch_config_sha256'), (args.data, 'data_sha256'),
-                      (checkpoint, 'checkpoint_sha256')):
+    for path, key in ((snapshot, 'launch_config_sha256'), (checkpoint, 'checkpoint_sha256')):
         if digest(path) != receipt[key]:
             raise ValueError(f'Expected the original evaluation input: {path}')
+    archive_digest = digest(args.data) if data_sha256 is None else data_sha256
+    if archive_digest != receipt['data_sha256']:
+        raise ValueError(f'Expected the original evaluation input: {args.data}')
 
     config = yaml.safe_load(snapshot.read_text(encoding='utf-8'))
     config['device'] = [args.device]
