@@ -422,6 +422,57 @@ class Frame300ShutdownTests(unittest.TestCase):
 
 
 class Frame300BudgetTests(unittest.TestCase):
+    def test_ctrgcn24_trains_the_plain_model_and_reuses_exact_reference_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'ntu.npz'
+            xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+            np.savez(archive, x_test=xyz, y_test=[[1]])
+            feeder = Feeder(archive, split='test')
+            reference, out = root / 'mamba', root / 'ctrgcn'
+            reference.mkdir()
+            out.mkdir()
+            args = SimpleNamespace(out=out, data=archive, reference_run=reference, device=0, batch_size=None,
+                                   preset=baseline.CTRGCN_24, shutdown=False,
+                                   audit_frame_copies=False, evaluate_all_copies=False)
+            reference_config = baseline.read_config(SimpleNamespace(**dict(vars(args), out=reference,
+                                                                          preset='clean-24')))
+            reference_receipt = {'epoch': 24, 'checkpoint': 'mamba.pt'}
+            receipt = {'epoch': 24, 'checkpoint': 'ctrgcn.pt'}
+            reference_report = reference / 'results_all_copies'
+            with patch.object(baseline, 'load_evaluation', return_value=(None, feeder, None)), \
+                    patch.object(baseline, 'evaluate_top1', return_value=80) as score, \
+                    patch.object(torch.cuda, 'get_device_name', return_value='test GPU'), \
+                    patch.object(baseline, 'load_completed_evaluation',
+                                 return_value=(reference_config, reference_receipt, {}, 'mamba.pt')), \
+                    patch.object(baseline, 'check_archive'), \
+                    patch.object(baseline.subprocess, 'check_output', return_value='test revision'), \
+                    patch.object(baseline, 'train', return_value=receipt) as train:
+                with patch('feeders.feeder_ntu_frame300.window_starts', side_effect=[[n // 10] for n in FRAME_COUNTS]):
+                    baseline.evaluate(reference_config, reference_receipt, reference_report,
+                                      preset='clean-24', mask_all_copies=True)
+                score.reset_mock()
+                baseline.run(args)
+                config = train.call_args.args[0]
+                expected = dict(reference_config, model='model.ctrgcn.Model', work_dir=str(out / 'train'),
+                                model_args={key: value for key, value in reference_config['model_args'].items()
+                                            if not key.startswith('mamba_')})
+                self.assertEqual(config, expected)
+                self.assertEqual(config['model_args']['in_channels'], 9)
+                self.assertEqual(train.call_args.kwargs['preset'], baseline.CTRGCN_24)
+                self.assertEqual(score.call_count, len(FRAME_COUNTS))
+                for count, call in zip(FRAME_COUNTS, score.call_args_list):
+                    dataset = call.args[1]
+                    self.assertEqual((dataset.count, dataset.starts[0], dataset.mask_all_copies),
+                                     (count, count // 10, count > 0))
+                args.batch_size = 16
+                with self.assertRaisesRegex(ValueError, 'differs from the saved reference'):
+                    baseline.run(args)
+                train.assert_called_once()
+            result = baseline.verify_all_copies_report(out / 'results', receipt)
+            self.assertEqual(result['scores']['model'], baseline.CTRGCN_24)
+            self.assertEqual(result['source_windows_sha256'], baseline.digest(reference_report / 'windows.npz'))
+
     def test_segment_presets_change_only_architecture_against_matched_budgets(self):
         args = SimpleNamespace(out=Path('candidate'), data=Path('NTU60_CS.npz'),
                                device=0, batch_size=None, preset='clean-18')

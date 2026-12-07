@@ -7,13 +7,15 @@ import sys
 
 
 def run_backward_check(model, optimizer, scaler, data, labels, amp,
-                       max_attempts=20, required_steps=2):
+                       max_attempts=20, required_steps=2, *, checked_parameter='temporal_mamba.in_proj.weight'):
     """Require finite, real updates; let GradScaler calibrate on early overflow."""
     import torch
 
     if required_steps < 1 or max_attempts < required_steps:
         raise ValueError('Require at least one successful step and enough attempts.')
-    original_mamba = model.temporal_mamba.in_proj.weight.detach().clone()
+    parameter = model.get_parameter(checked_parameter)
+    checked_layer = 'Mamba branch' if checked_parameter == 'temporal_mamba.in_proj.weight' else checked_parameter
+    original_weight = parameter.detach().clone()
     successful = 0
     overflows = 0
     last_bad = []
@@ -23,7 +25,7 @@ def run_backward_check(model, optimizer, scaler, data, labels, amp,
             logits = model(data)
             loss = torch.nn.functional.cross_entropy(logits, labels)
         if logits.shape != (data.shape[0], model.fc.out_features):
-            raise RuntimeError('Hybrid forward pass returned an invalid logits shape.')
+            raise RuntimeError('Model forward pass returned an invalid logits shape.')
         if not torch.isfinite(logits).all().item() or not torch.isfinite(loss).item():
             raise RuntimeError('Non-finite forward logits/loss. Loss scaling cannot fix this; '
                                'run --precision fp32 to isolate the precision problem.')
@@ -49,9 +51,9 @@ def run_backward_check(model, optimizer, scaler, data, labels, amp,
                   'first invalid gradients: {}'.format(attempt, old_scale, new_scale, last_bad[:5]),
                   flush=True)
             continue
-        mamba_gradient = model.temporal_mamba.in_proj.weight.grad
-        if mamba_gradient is None or mamba_gradient.abs().max().item() == 0:
-            raise RuntimeError('The Mamba branch did not receive a nonzero gradient.')
+        gradient = parameter.grad
+        if gradient is None or gradient.abs().max().item() == 0:
+            raise RuntimeError(f'The {checked_layer} did not receive a nonzero gradient.')
         scaler.step(optimizer)
         scaler.update()
         bad_weights = [name for name, parameter in model.named_parameters()
@@ -63,8 +65,8 @@ def run_backward_check(model, optimizer, scaler, data, labels, amp,
             'AMP' if amp else 'FP32', attempt, loss.item(), successful, required_steps,
             scaler.get_scale()), flush=True)
         if successful >= required_steps:
-            if torch.equal(original_mamba, model.temporal_mamba.in_proj.weight.detach()):
-                raise RuntimeError('Mamba weights did not change despite the reported updates.')
+            if torch.equal(original_weight, parameter.detach()):
+                raise RuntimeError(f'The {checked_layer} weights did not change despite the reported updates.')
             return dict(attempts=attempt, successful_steps=successful,
                         overflow_attempts=overflows, final_scale=scaler.get_scale())
     raise RuntimeError('Only {} finite updates in {} attempts; last invalid gradients: {}. '

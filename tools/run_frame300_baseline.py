@@ -24,6 +24,8 @@ DEFAULT_OUT = ROOT / 'work_dir/ntu60/xsub/ctrgcn_mamba_frame300'
 CLEAN12_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean12')
 CLEAN18_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean18')
 CLEAN24_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean24')
+CTRGCN_24 = 'ctrgcn-24'
+MAMBA_MODEL_ARGS = ('mamba_d_state', 'mamba_d_conv', 'mamba_expand')
 SHUTDOWN = Path('/usr/bin/shutdown')
 SPLIT_SIZES = {'train': 40091, 'test': 16487}
 SEGMENT_PRESETS = {
@@ -44,7 +46,7 @@ def read_config(args, *, data_sha256=None):
         config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
     elif args.preset == 'clean-12':
         config.update(num_epoch=12, warm_up_epoch=1, step=[7, 10])
-    elif args.preset == 'clean-24' or args.preset in SEGMENT_24_PRESETS:
+    elif args.preset in ('clean-24', CTRGCN_24) or args.preset in SEGMENT_24_PRESETS:
         config.update(num_epoch=24, warm_up_epoch=1, step=[13, 20])
     elif args.preset == 'clean-18' or args.preset in SEGMENT_PRESETS:
         config.update(num_epoch=18, warm_up_epoch=1, step=[10, 15])
@@ -70,7 +72,11 @@ def read_config(args, *, data_sha256=None):
             config['train_feeder_args']['rotation_radians'] = 0.2
         else:
             config.update(num_epoch=20, base_lr=0.001, step=[17])
-    if args.preset in READOUT_PRESETS:
+    if args.preset == CTRGCN_24:
+        config['model'] = 'model.ctrgcn.Model'
+        for key in MAMBA_MODEL_ARGS:
+            config['model_args'].pop(key)
+    elif args.preset in READOUT_PRESETS:
         config['model'] = 'model.ctrgcn_mamba_segment.Model'
         config['model_args'].update(READOUT_PRESETS[args.preset])
     if args.batch_size is not None:
@@ -102,7 +108,7 @@ def smoke(config):
     from tools.check_mamba import run_backward_check
 
     if not torch.cuda.is_available():
-        raise RuntimeError('The official Mamba-1 CUDA extensions and a CUDA GPU are required.')
+        raise RuntimeError('A CUDA GPU is required for this experiment.')
     torch.set_num_threads(config['cpu_threads'])
     torch.manual_seed(config['seed'])
     torch.backends.cuda.matmul.allow_tf32 = config['fast']
@@ -119,7 +125,9 @@ def smoke(config):
                                 momentum=0.9, nesterov=config['nesterov'],
                                 weight_decay=config['weight_decay'])
     scaler = torch.amp.GradScaler('cuda', enabled=config['amp'])
-    run_backward_check(model, optimizer, scaler, data, labels, config['amp'], required_steps=1)
+    checked_parameter = 'fc.weight' if config['model'] == 'model.ctrgcn.Model' else 'temporal_mamba.in_proj.weight'
+    run_backward_check(model, optimizer, scaler, data, labels, config['amp'], required_steps=1,
+                       checked_parameter=checked_parameter)
     if config['model'] == 'model.ctrgcn_mamba_segment.Model':
         trained_layers = [model.segment_readout.score[-1]]
         if model.local_motion is not None:
@@ -259,7 +267,7 @@ def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoi
         'clean-12', 'clean-18', 'clean-24', 'continue-clean-20', 'rotate-clean-18')
     frame_counts = (0,) if clean_only else FRAME_COUNTS
     mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' or mask_all_copies else MASK_SEEDS
-    model_name = preset if preset in READOUT_PRESETS else 'ctrgcn_mamba_frame300'
+    model_name = preset if preset in READOUT_PRESETS or preset == CTRGCN_24 else 'ctrgcn_mamba_frame300'
     fixed = {}
     if reference_windows is not None:
         with np.load(reference_windows, allow_pickle=False) as archive:
@@ -429,15 +437,21 @@ def run(args):
         data_sha256 = digest(args.data)
         config = read_config(args, data_sha256=data_sha256)
         reference_windows = None
-        if args.preset in READOUT_PRESETS:
+        if args.preset in READOUT_PRESETS or args.preset == CTRGCN_24:
             baseline_args = SimpleNamespace(out=args.reference_run, data=args.data,
                                             device=args.device, batch_size=None)
             locked, locked_receipt, _, _ = load_completed_evaluation(baseline_args)
             reference_report = args.reference_run / 'results_all_copies'
             verify_all_copies_report(reference_report, locked_receipt)
-            shared = dict(config, model=locked['model'], work_dir=locked['work_dir'],
-                          model_args={key: value for key, value in config['model_args'].items()
-                                      if key not in READOUT_PRESETS[args.preset]})
+            shared = dict(config, model=locked['model'], work_dir=locked['work_dir'])
+            if args.preset == CTRGCN_24:
+                if locked['model'] != 'model.ctrgcn_mamba.Model' or locked_receipt['epoch'] != 24:
+                    raise ValueError('Expected the saved 24-epoch standard Mamba baseline as the reference.')
+                locked = dict(locked, model_args={key: value for key, value in locked['model_args'].items()
+                                                  if key not in MAMBA_MODEL_ARGS})
+            else:
+                shared['model_args'] = {key: value for key, value in config['model_args'].items()
+                                        if key not in READOUT_PRESETS[args.preset]}
             locked['train_feeder_args']['data_path'] = str(args.data)
             if shared != locked:
                 raise ValueError(f'Candidate training configuration differs from the saved reference: {args.reference_run}')
@@ -467,7 +481,7 @@ def main():
     parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
     parser.add_argument('--out', type=Path)
     parser.add_argument('--reference-run', type=Path,
-                        help='Matched baseline for readout training, or the original 18-epoch windows for clean-24 evaluation')
+                        help='Matched baseline for an architecture comparison, or 18-epoch windows for clean-24 evaluation')
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--batch-size', type=int, help='Override the training and evaluation batch size')
     presets = parser.add_mutually_exclusive_group()
@@ -479,6 +493,8 @@ def main():
                          help='Train from scratch for 18 epochs and evaluate only clean Top-1')
     presets.add_argument('--clean-24', dest='preset', action='store_const', const='clean-24',
                          help='Train the standard baseline from scratch for 24 epochs and evaluate only clean Top-1')
+    presets.add_argument('--ctrgcn-24', dest='preset', action='store_const', const=CTRGCN_24,
+                         help='Train plain CTR-GCN for 24 epochs and evaluate all six matched occlusion conditions')
     presets.add_argument('--continue-clean-20', dest='preset', action='store_const', const='continue-clean-20',
                          help='Continue the saved clean-12 model through epoch 20 and evaluate clean Top-1')
     presets.add_argument('--rotate-clean-18', dest='preset', action='store_const', const='rotate-clean-18',
@@ -506,16 +522,20 @@ def main():
                   'continue-clean-20': '_clean20_resume', 'rotate-clean-18': '_clean18_rotate'}
         suffix = suffix.get(args.preset, '_' + args.preset.replace('-', '_'))
         args.out = DEFAULT_OUT.with_name(DEFAULT_OUT.name + suffix)
+        if args.preset == CTRGCN_24:
+            args.out = DEFAULT_OUT.with_name('ctrgcn_frame300_clean24')
     if args.smoke_only:
         smoke(read_config(args))
         return
     args.data = args.data.resolve(strict=True)
     args.out = args.out.resolve()
-    if args.preset in READOUT_PRESETS:
-        default_reference = CLEAN24_OUT if args.preset in SEGMENT_24_PRESETS else CLEAN18_OUT
+    if args.preset == CTRGCN_24 and (args.evaluate_all_copies or args.audit_frame_copies):
+        parser.error('--ctrgcn-24 evaluates all six matched conditions as part of the training command.')
+    if args.preset in READOUT_PRESETS or args.preset == CTRGCN_24:
+        default_reference = CLEAN24_OUT if args.preset in SEGMENT_24_PRESETS or args.preset == CTRGCN_24 else CLEAN18_OUT
         args.reference_run = (args.reference_run or default_reference).resolve(strict=True)
         if args.out == args.reference_run:
-            parser.error('Use a separate output directory for the new readout model.')
+            parser.error('Use a separate output directory for the new model.')
     args.out.mkdir(parents=True, exist_ok=True)
 
     import fcntl
