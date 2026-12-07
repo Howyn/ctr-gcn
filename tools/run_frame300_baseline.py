@@ -23,6 +23,7 @@ CONFIG = ROOT / 'config/nturgbd-cross-subject/ctrgcn_mamba_frame300.yaml'
 DEFAULT_OUT = ROOT / 'work_dir/ntu60/xsub/ctrgcn_mamba_frame300'
 CLEAN12_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean12')
 CLEAN18_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean18')
+CLEAN24_OUT = DEFAULT_OUT.with_name(DEFAULT_OUT.name + '_clean24')
 SHUTDOWN = Path('/usr/bin/shutdown')
 SPLIT_SIZES = {'train': 40091, 'test': 16487}
 SEGMENT_PRESETS = {
@@ -30,6 +31,8 @@ SEGMENT_PRESETS = {
     'reliable-readout': dict(use_reliability=True, use_local_motion=False),
     'reliable-readout-local': dict(use_reliability=True, use_local_motion=True),
 }
+SEGMENT_24_PRESETS = {f'{name}-24': options for name, options in SEGMENT_PRESETS.items()}
+READOUT_PRESETS = {**SEGMENT_PRESETS, **SEGMENT_24_PRESETS}
 
 
 def read_config(args, *, data_sha256=None):
@@ -41,13 +44,10 @@ def read_config(args, *, data_sha256=None):
         config.update(num_epoch=7, warm_up_epoch=1, step=[4, 6])
     elif args.preset == 'clean-12':
         config.update(num_epoch=12, warm_up_epoch=1, step=[7, 10])
-    elif args.preset == 'clean-24':
+    elif args.preset == 'clean-24' or args.preset in SEGMENT_24_PRESETS:
         config.update(num_epoch=24, warm_up_epoch=1, step=[13, 20])
     elif args.preset == 'clean-18' or args.preset in SEGMENT_PRESETS:
         config.update(num_epoch=18, warm_up_epoch=1, step=[10, 15])
-        if args.preset in SEGMENT_PRESETS:
-            config['model'] = 'model.ctrgcn_mamba_segment.Model'
-            config['model_args'].update(SEGMENT_PRESETS[args.preset])
     elif args.preset in ('continue-clean-20', 'rotate-clean-18'):
         if args.out.resolve() == CLEAN12_OUT.resolve():
             raise ValueError('Use a separate --out for the continuation run.')
@@ -70,6 +70,9 @@ def read_config(args, *, data_sha256=None):
             config['train_feeder_args']['rotation_radians'] = 0.2
         else:
             config.update(num_epoch=20, base_lr=0.001, step=[17])
+    if args.preset in READOUT_PRESETS:
+        config['model'] = 'model.ctrgcn_mamba_segment.Model'
+        config['model_args'].update(READOUT_PRESETS[args.preset])
     if args.batch_size is not None:
         config.update(batch_size=args.batch_size, test_batch_size=args.batch_size)
     for split in SPLIT_SIZES:
@@ -256,7 +259,7 @@ def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoi
         'clean-12', 'clean-18', 'clean-24', 'continue-clean-20', 'rotate-clean-18')
     frame_counts = (0,) if clean_only else FRAME_COUNTS
     mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' or mask_all_copies else MASK_SEEDS
-    model_name = preset if preset in SEGMENT_PRESETS else 'ctrgcn_mamba_frame300'
+    model_name = preset if preset in READOUT_PRESETS else 'ctrgcn_mamba_frame300'
     fixed = {}
     if reference_windows is not None:
         with np.load(reference_windows, allow_pickle=False) as archive:
@@ -304,6 +307,16 @@ def verify_report(report, receipt):
     return metadata
 
 
+def verify_all_copies_report(report, receipt):
+    from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS
+
+    metadata = verify_report(report, receipt)
+    if (metadata['mask_policy'] != 'all_copies' or tuple(metadata['frame_counts']) != FRAME_COUNTS
+            or tuple(metadata['mask_seeds']) != MASK_SEEDS[:1]):
+        raise ValueError(f'Expected all six baseline levels and their original windows in {report}')
+    return metadata
+
+
 def load_completed_evaluation(args):
     import yaml
 
@@ -329,12 +342,32 @@ def load_completed_evaluation(args):
 def evaluate_all_copies(args):
     config, receipt, _, checkpoint = load_completed_evaluation(args)
     report = args.out / 'results_all_copies'
+    reference_windows = None
+    if args.preset == 'clean-24':
+        if (receipt['epoch'] != 24 or config['num_epoch'] != 24
+                or config['model'] != 'model.ctrgcn_mamba.Model'):
+            raise ValueError('Expected the saved 24-epoch standard Mamba baseline.')
+        reference = args.reference_run or CLEAN18_OUT
+        reference_receipt = json.loads((reference / 'train/completed.json').read_text(encoding='utf-8'))
+        reference_report = reference / 'results_all_copies'
+        if reference_receipt['epoch'] != 18 or reference_receipt['data_sha256'] != receipt['data_sha256']:
+            raise ValueError('Expected the original 18-epoch windows for the same data archive.')
+        verify_all_copies_report(reference_report, reference_receipt)
+        reference_windows = reference_report / 'windows.npz'
     if not report.exists():
         print(f'Evaluating the saved checkpoint across all frame counts: {checkpoint}', flush=True)
-        evaluate(config, receipt, report, preset=args.preset, mask_all_copies=True, checkpoint=checkpoint)
-    metadata = verify_report(report, receipt)
-    if metadata['mask_policy'] != 'all_copies':
-        raise ValueError(f'Expected an all-copies evaluation report: {report}')
+        evaluate(config, receipt, report, preset=args.preset, mask_all_copies=True, checkpoint=checkpoint,
+                 reference_windows=reference_windows)
+    metadata = verify_all_copies_report(report, receipt)
+    if reference_windows is not None:
+        import numpy as np
+
+        with np.load(reference_windows, allow_pickle=False) as expected, \
+                np.load(report / 'windows.npz', allow_pickle=False) as actual:
+            if set(actual.files) != set(expected.files):
+                raise ValueError(f'Unexpected evaluation windows: {report}')
+            for key in expected.files:
+                np.testing.assert_array_equal(actual[key], expected[key], err_msg=f'Window mismatch: {key}')
     print(f'All-copies occluded mean: {metadata["scores"]["occluded_mean"]:.3f}%', flush=True)
     print(f'Saved results: {report / "summary.csv"}', flush=True)
 
@@ -396,23 +429,18 @@ def run(args):
         data_sha256 = digest(args.data)
         config = read_config(args, data_sha256=data_sha256)
         reference_windows = None
-        if args.preset in SEGMENT_PRESETS:
-            from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS
-
+        if args.preset in READOUT_PRESETS:
             baseline_args = SimpleNamespace(out=args.reference_run, data=args.data,
                                             device=args.device, batch_size=None)
             locked, locked_receipt, _, _ = load_completed_evaluation(baseline_args)
             reference_report = args.reference_run / 'results_all_copies'
-            reference = verify_report(reference_report, locked_receipt)
-            if (reference['mask_policy'] != 'all_copies' or tuple(reference['frame_counts']) != FRAME_COUNTS
-                    or tuple(reference['mask_seeds']) != MASK_SEEDS[:1]):
-                raise ValueError(f'Expected all six baseline levels and their original windows in {reference_report}')
+            verify_all_copies_report(reference_report, locked_receipt)
             shared = dict(config, model=locked['model'], work_dir=locked['work_dir'],
                           model_args={key: value for key, value in config['model_args'].items()
-                                      if key not in SEGMENT_PRESETS[args.preset]})
+                                      if key not in READOUT_PRESETS[args.preset]})
             locked['train_feeder_args']['data_path'] = str(args.data)
             if shared != locked:
-                raise ValueError('Candidate training configuration differs from the saved clean-18 recipe.')
+                raise ValueError(f'Candidate training configuration differs from the saved reference: {args.reference_run}')
             reference_windows = reference_report / 'windows.npz'
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
         receipt = train(config, data_sha256, revision, preset=args.preset)
@@ -438,8 +466,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
     parser.add_argument('--out', type=Path)
-    parser.add_argument('--reference-run', type=Path, default=CLEAN18_OUT,
-                        help='Saved clean-18 baseline and evaluation windows for the new readout presets')
+    parser.add_argument('--reference-run', type=Path,
+                        help='Matched baseline for readout training, or the original 18-epoch windows for clean-24 evaluation')
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--batch-size', type=int, help='Override the training and evaluation batch size')
     presets = parser.add_mutually_exclusive_group()
@@ -455,9 +483,10 @@ def main():
                          help='Continue the saved clean-12 model through epoch 20 and evaluate clean Top-1')
     presets.add_argument('--rotate-clean-18', dest='preset', action='store_const', const='rotate-clean-18',
                          help='Fine-tune the saved clean-12 model with rotation for 6 epochs and evaluate clean Top-1')
-    for preset in SEGMENT_PRESETS:
+    for preset in READOUT_PRESETS:
+        epochs = 24 if preset in SEGMENT_24_PRESETS else 18
         presets.add_argument(f'--{preset}', dest='preset', action='store_const', const=preset,
-                             help='Train this readout variant under the frozen clean-18 recipe')
+                             help=f'Train this readout variant under the frozen clean-{epochs} recipe')
     parser.set_defaults(preset='standard')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--smoke-only', action='store_true', help='Check CUDA forward/backward without training')
@@ -482,8 +511,9 @@ def main():
         return
     args.data = args.data.resolve(strict=True)
     args.out = args.out.resolve()
-    if args.preset in SEGMENT_PRESETS:
-        args.reference_run = args.reference_run.resolve(strict=True)
+    if args.preset in READOUT_PRESETS:
+        default_reference = CLEAN24_OUT if args.preset in SEGMENT_24_PRESETS else CLEAN18_OUT
+        args.reference_run = (args.reference_run or default_reference).resolve(strict=True)
         if args.out == args.reference_run:
             parser.error('Use a separate output directory for the new readout model.')
     args.out.mkdir(parents=True, exist_ok=True)

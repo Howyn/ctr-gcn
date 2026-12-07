@@ -422,17 +422,56 @@ class Frame300ShutdownTests(unittest.TestCase):
 
 
 class Frame300BudgetTests(unittest.TestCase):
-    def test_segment_presets_change_only_architecture_against_clean18(self):
+    def test_segment_presets_change_only_architecture_against_matched_budgets(self):
         args = SimpleNamespace(out=Path('candidate'), data=Path('NTU60_CS.npz'),
                                device=0, batch_size=None, preset='clean-18')
-        locked = baseline.read_config(args)
-        for preset, options in baseline.SEGMENT_PRESETS.items():
-            with self.subTest(preset=preset):
-                args.preset = preset
-                config = baseline.read_config(args)
-                expected = dict(locked, model='model.ctrgcn_mamba_segment.Model',
-                                model_args=dict(locked['model_args'], **options))
-                self.assertEqual(config, expected)
+        for epochs, presets in ((18, baseline.SEGMENT_PRESETS), (24, baseline.SEGMENT_24_PRESETS)):
+            args.preset = f'clean-{epochs}'
+            locked = baseline.read_config(args)
+            for preset, options in presets.items():
+                with self.subTest(preset=preset):
+                    args.preset = preset
+                    config = baseline.read_config(args)
+                    expected = dict(locked, model='model.ctrgcn_mamba_segment.Model',
+                                    model_args=dict(locked['model_args'], **options))
+                    self.assertEqual(config, expected)
+
+    def test_clean24_reuses_saved_clean18_windows_without_training(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'ntu.npz'
+            xyz = skeleton().transpose(1, 3, 2, 0).reshape(1, 30, 150)
+            np.savez(archive, x_test=xyz, y_test=[[1]])
+            feeder = Feeder(archive, split='test')
+            reference, out = root / 'clean18', root / 'clean24'
+            (reference / 'train').mkdir(parents=True)
+            out.mkdir()
+            receipt18 = {'epoch': 18, 'checkpoint': 'base18.pt', 'data_sha256': 'test-data'}
+            receipt24 = dict(receipt18, epoch=24, checkpoint='base24.pt')
+            baseline.json_write(reference / 'train/completed.json', receipt18)
+            config = {'seed': 1, 'num_epoch': 24, 'model': 'model.ctrgcn_mamba.Model'}
+            args = SimpleNamespace(out=out, preset='clean-24', reference_run=reference, shutdown=False,
+                                   audit_frame_copies=False, evaluate_all_copies=True)
+            with patch.object(baseline, 'load_evaluation', return_value=(None, feeder, None)), \
+                    patch.object(baseline, 'evaluate_top1', return_value=80) as score, \
+                    patch.object(baseline, 'load_completed_evaluation', return_value=(config, receipt24, {}, 'base24.pt')), \
+                    patch.object(baseline, 'train') as train, \
+                    patch.object(torch.cuda, 'get_device_name', return_value='test GPU'):
+                reference_report = reference / 'results_all_copies'
+                with patch('feeders.feeder_ntu_frame300.window_starts', side_effect=[[n // 10] for n in FRAME_COUNTS]):
+                    baseline.evaluate({'seed': 1}, receipt18, reference_report,
+                                      preset='clean-18', mask_all_copies=True)
+                score.reset_mock()
+                baseline.run(args)
+                train.assert_not_called()
+                for count, call in zip(FRAME_COUNTS, score.call_args_list):
+                    self.assertEqual(call.args[1].starts[0], count // 10)
+                self.assertEqual(score.call_count, len(FRAME_COUNTS))
+                score.reset_mock()
+                baseline.run(args)
+                score.assert_not_called()
+            result = baseline.verify_all_copies_report(out / 'results_all_copies', receipt24)
+            self.assertEqual(result['source_windows_sha256'], baseline.digest(reference_report / 'windows.npz'))
 
     def test_readout_evaluation_uses_exact_reference_windows(self):
         with tempfile.TemporaryDirectory() as directory:
