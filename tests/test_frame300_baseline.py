@@ -10,7 +10,8 @@ from unittest.mock import DEFAULT, patch
 import numpy as np
 import torch
 
-from feeders.feeder_ntu_frame300 import FRAME_COUNTS, Feeder, OccludedFrames, frame_features, window_starts
+from feeders.feeder_ntu_frame300 import (FRAME_COUNTS, Feeder, InterpolatedFrames, OccludedFrames,
+                                        frame_features, window_starts)
 from model.mamba_frame_state import ScanInputs
 from model.ctrgcn_mamba_segment import Model as SegmentModel, SegmentReadout, VisibleLocalMotion
 from tools import run_frame300_baseline as baseline
@@ -27,6 +28,26 @@ def skeleton():
 
 
 class Frame300FeatureTests(unittest.TestCase):
+    def test_interpolation_uses_visible_endpoints_and_keeps_original_observation_mask(self):
+        raw = np.zeros((3, 80, 25, 2), dtype=np.float32)
+        raw[..., 0] = np.arange(1, 81, dtype=np.float32)[None, :, None]
+        clean = frame_features(raw)
+        raw[:, 20:30, :, 0] = 1234  # The masked coordinates must not affect imputation.
+
+        class FeederStub:
+            label = [1]
+
+            def raw_sample(self, index):
+                return raw
+
+        filled, _, _, observed = InterpolatedFrames(FeederStub(), [20], 10, include_observed=True)[0]
+        synthetic = np.isin(np.arange(300) % 80, np.arange(20, 30))
+        np.testing.assert_allclose(filled, clean, atol=1e-5)
+        np.testing.assert_array_equal(observed[0], ~synthetic)
+        np.testing.assert_array_equal(observed[1], False)
+        edge, *_ = InterpolatedFrames(FeederStub(), [0], 10)[0]
+        np.testing.assert_array_equal(edge[:, np.arange(300) % 80 < 10], 0)
+
     def test_repetition_relative_coordinates_and_absent_actor(self):
         raw = skeleton()
         features = frame_features(raw)
@@ -161,6 +182,20 @@ class SegmentReadoutTests(unittest.TestCase):
         output.square().mean().backward()
         self.assertTrue(model.segment_readout.score[-1].weight.grad.ne(0).any())
         self.assertTrue(model.local_motion.project.weight.grad.ne(0).any())
+
+    def test_filled_input_can_use_original_actor_observations(self):
+        fake_mamba = ModuleType('mamba_ssm')
+        fake_mamba.Mamba = lambda **_: torch.nn.Identity()
+        with patch.dict(sys.modules, {'mamba_ssm': fake_mamba}):
+            model = SegmentModel(num_point=25, num_person=2, in_channels=9,
+                                 graph='graph.ntu_rgb_d.Graph', graph_args={'labeling_mode': 'spatial'})
+        data = torch.ones(1, 9, 8, 25, 2)
+        tokens = torch.randn(2, 2, model.fc.in_features)
+        observed = torch.tensor([[[True, True, False, False, True, True, True, True], [False] * 8]])
+        with patch.object(model, 'temporal_tokens', return_value=(tokens, 2)), \
+                patch.object(model.segment_readout, 'forward', wraps=model.segment_readout.forward) as readout:
+            model(data, observed=observed)
+            torch.testing.assert_close(readout.call_args.args[1], torch.tensor([[0.5, 1.0], [0.0, 0.0]]))
 
     def test_initial_readout_is_uniform_on_clean_tokens_and_ignores_hidden_features(self):
         readout = SegmentReadout(1, segment_length=2)

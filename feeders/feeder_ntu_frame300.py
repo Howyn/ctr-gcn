@@ -30,6 +30,32 @@ def frame_features(raw, start=0, count=0, *, mask_all_copies=False):
 
 def features_and_missing(raw, start, count, *, mask_all_copies=False):
     """Return model features and the synthetic frame mask on the aligned time axis."""
+    features, missing, _ = _frame_features(raw, start, count, mask_all_copies=mask_all_copies)
+    return features, missing
+
+
+def interpolate_xyz(xyz, visible, missing, source):
+    """Fill bounded gaps in one original sequence, then replicate its time indices."""
+    length = int(source.max()) + 1
+    available = visible[:length].copy()
+    hidden = np.flatnonzero(missing[:length])
+    for person in range(visible.shape[1]):
+        anchors = np.flatnonzero(visible[:length, person])
+        indices = np.searchsorted(anchors, hidden)
+        bounded = (indices > 0) & (indices < anchors.size)
+        targets, indices = hidden[bounded], indices[bounded]
+        if not targets.size:
+            continue
+        left, right = anchors[indices - 1], anchors[indices]
+        fraction = ((targets - left) / (right - left)).astype(xyz.dtype)[None, :, None]
+        person_xyz = xyz[:, :length, :, person]
+        person_xyz[:, targets] = (1 - fraction) * person_xyz[:, left] + fraction * person_xyz[:, right]
+        available[targets, person] = True
+    xyz[:] = xyz[:, :length][:, source]
+    return available[source]
+
+
+def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=False):
     if count not in FRAME_COUNTS or not 0 <= start <= OCCLUSION_PREFIX - count:
         raise ValueError(f'Invalid frame window: start={start}, count={count}')
 
@@ -52,11 +78,12 @@ def features_and_missing(raw, start, count, *, mask_all_copies=False):
     xyz, relative, motion = features[:3], features[3:6], features[6:]
     xyz[:] = raw[:, source]
     xyz *= visible[:, None, :]
+    available = interpolate_xyz(xyz, visible, missing, source) if interpolate and count else visible
     relative[:] = xyz - xyz[:, :, REFERENCE_JOINT:REFERENCE_JOINT + 1]
     motion[:, :-1] = xyz[:, 1:] - xyz[:, :-1]
-    motion[:, :-1] *= (visible[1:] & visible[:-1])[:, None, :]
+    motion[:, :-1] *= (available[1:] & available[:-1])[:, None, :]
     motion[:, -1] = 0
-    return features, missing
+    return features, missing, visible.T
 
 
 class Feeder(JointFeeder):
@@ -94,3 +121,16 @@ class OccludedFrames(Dataset):
     def __getitem__(self, index):
         return self.feeder.window_sample(index, self.starts[index], self.count,
                                          mask_all_copies=self.mask_all_copies, include_missing=self.include_missing)
+
+
+class InterpolatedFrames(OccludedFrames):
+    def __init__(self, feeder, starts, count, *, include_observed=False):
+        super().__init__(feeder, starts, count, mask_all_copies=True)
+        self.include_observed = include_observed
+
+    def __getitem__(self, index):
+        raw = self.feeder.raw_sample(index)
+        data, _, observed = _frame_features(raw, self.starts[index], self.count,
+                                            mask_all_copies=True, interpolate=True)
+        sample = (data, self.feeder.label[index], index)
+        return (*sample, observed) if self.include_observed else sample

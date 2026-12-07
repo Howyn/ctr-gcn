@@ -67,12 +67,13 @@ class Model(CTRGCNMamba):
             self.segment_readout = SegmentReadout(channels)
             self.local_motion = VisibleLocalMotion(channels) if use_local_motion else None
 
-    def forward(self, x):
+    def forward(self, x, *, observed=None):
         tokens, people = self.temporal_tokens(x)
         temporal = tokens + self.temporal_mamba(self.temporal_norm(tokens))
         reliability = tokens.new_ones(tokens.shape[:2], dtype=torch.float32)
         if self.use_reliability:
-            observed = x[:, :3].ne(0).any(dim=(1, 3)).transpose(1, 2)
+            if observed is None:
+                observed = x[:, :3].ne(0).any(dim=(1, 3)).transpose(1, 2)
             reliability = observed.reshape(tokens.shape[0], tokens.shape[1], 4).float().mean(dim=-1)
         if self.local_motion is not None:
             temporal = temporal + self.local_motion(tokens, reliability)

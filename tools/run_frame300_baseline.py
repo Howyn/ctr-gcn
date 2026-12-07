@@ -244,8 +244,12 @@ def evaluate_top1(model, dataset, config, device):
     finite = torch.ones((), dtype=torch.bool, device=device)
     total = 0
     with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=config['amp']):
-        for data, target, _ in loader:
-            logits = model(data.to(device, non_blocking=True))
+        for data, target, _, *observations in loader:
+            data = data.to(device, non_blocking=True)
+            if observations:
+                logits = model(data, observed=observations[0].to(device, non_blocking=True))
+            else:
+                logits = model(data)
             target = target.to(device, non_blocking=True)
             finite &= torch.isfinite(logits).all()
             hits += (logits.argmax(1) == target).sum()
