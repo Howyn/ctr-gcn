@@ -77,10 +77,8 @@ def evaluate(model, dataset, config, device):
                 delta_pp=100 * (fixed - broken) / samples, fixed=fixed, broken=broken)
 
 
-def run(args):
-    import numpy as np
-
-    from feeders.feeder_ntu_frame300 import MASK_SEEDS, InterpolatedFrames
+def load_parallel_source(args):
+    from feeders.feeder_ntu_frame300 import MASK_SEEDS
 
     print(f'Checking the NTU60 archive and saved checkpoint in {args.run}.', flush=True)
     data_sha256 = digest(args.data, show_progress=True)
@@ -92,6 +90,16 @@ def run(args):
             or saved['mask_policy'] != 'all_copies' or tuple(saved['frame_counts']) != FRAME_COUNTS
             or saved['mask_seeds'] != [seed] or saved['scores']['model'] != 'parallel_mamba'):
         raise ValueError(f'Expected the ordinary parallel Mamba model from the eight-epoch suite: {args.run}')
+    return config, receipt, saved, checkpoint
+
+
+def run(args):
+    import numpy as np
+
+    from feeders.feeder_ntu_frame300 import MASK_SEEDS, InterpolatedFrames
+
+    config, receipt, saved, checkpoint = load_parallel_source(args)
+    seed = MASK_SEEDS[0]
     print(f'Loading checkpoint: {checkpoint}', flush=True)
     model, feeder, device = load_evaluation(config, checkpoint)
     rows = []

@@ -129,6 +129,14 @@ class OccludedFrames(Dataset):
                                          mask_all_copies=self.mask_all_copies, include_missing=self.include_missing)
 
 
+def interpolated_features(raw, start, count, *, include_distances=False):
+    """Return interpolated features, original observations, and optional anchor distances."""
+    distances = np.zeros((ALIGNED_FRAMES, raw.shape[3]), dtype=np.float32) if include_distances else None
+    data, _, observed = _frame_features(raw, start, count, mask_all_copies=True, interpolate=True,
+                                        distances=distances)
+    return data, observed, None if distances is None else distances.T
+
+
 class InterpolatedFrames(OccludedFrames):
     def __init__(self, feeder, starts, count, *, include_observed=False, include_distances=False):
         super().__init__(feeder, starts, count, mask_all_copies=True)
@@ -137,13 +145,11 @@ class InterpolatedFrames(OccludedFrames):
 
     def __getitem__(self, index):
         raw = self.feeder.raw_sample(index)
-        # A positive entry marks a filled pose and counts frames to its nearest real anchor.
-        distances = np.zeros((ALIGNED_FRAMES, raw.shape[3]), dtype=np.float32) if self.include_distances else None
-        data, _, observed = _frame_features(raw, self.starts[index], self.count,
-                                            mask_all_copies=True, interpolate=True, distances=distances)
+        data, observed, distances = interpolated_features(raw, self.starts[index], self.count,
+                                                          include_distances=self.include_distances)
         sample = (data, self.feeder.label[index], index)
         if self.include_observed:
             sample = (*sample, observed)
         if distances is not None:
-            sample = (*sample, distances.T)
+            sample = (*sample, distances)
         return sample
