@@ -17,9 +17,15 @@ class EarlyMambaBranch(nn.Module):
         self.project = nn.Linear(channels, backbone.fc.in_features, bias=False)
         nn.init.zeros_(self.project.weight)
 
-    def forward(self, tokens, people):
+    def forward(self, tokens, people, reliability=None):
         features = self.mamba(self.norm(tokens))
-        pooled = features.unflatten(0, (-1, people)).mean(dim=2).mean(dim=1)
+        features = features.unflatten(0, (-1, people))
+        if reliability is None:
+            pooled = features.mean(dim=2).mean(dim=1)
+        else:
+            weights = reliability.unflatten(0, (-1, people)).float()
+            support = weights.sum(dim=(1, 2)).clamp_min(1e-6)
+            pooled = (features.float() * weights[..., None]).sum(dim=(1, 2)) / support[:, None]
         return self.project(pooled)
 
 

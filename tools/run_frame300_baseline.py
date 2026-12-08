@@ -125,15 +125,26 @@ def smoke(config):
                                 momentum=0.9, nesterov=config['nesterov'],
                                 weight_decay=config['weight_decay'])
     scaler = torch.amp.GradScaler('cuda', enabled=config['amp'])
-    checked_parameter = 'fc.weight' if config['model'] == 'model.ctrgcn.Model' else 'temporal_mamba.in_proj.weight'
-    run_backward_check(model, optimizer, scaler, data, labels, config['amp'], required_steps=1,
+    parallel = config['model'] == 'model.ctrgcn_mamba_parallel.Model'
+    if parallel:
+        checked_parameter = 'temporal_branch.project.weight'
+    elif config['model'] == 'model.ctrgcn.Model':
+        checked_parameter = 'fc.weight'
+    else:
+        checked_parameter = 'temporal_mamba.in_proj.weight'
+    run_backward_check(model, optimizer, scaler, data, labels, config['amp'], required_steps=2 if parallel else 1,
                        checked_parameter=checked_parameter)
+    if parallel:
+        gradient = model.temporal_branch.mamba.in_proj.weight.grad
+        if gradient is None or not gradient.ne(0).any().item():
+            raise RuntimeError('Mamba did not receive a gradient after the zero projection was updated.')
     if config['model'] == 'model.ctrgcn_mamba_segment.Model':
         trained_layers = [model.segment_readout.score[-1]]
         if model.local_motion is not None:
             trained_layers.append(model.local_motion.project)
         if any(layer.weight.grad is None or not layer.weight.grad.ne(0).any().item() for layer in trained_layers):
             raise RuntimeError('A new readout layer did not receive a nonzero training gradient.')
+    if config['model'] == 'model.ctrgcn_mamba_segment.Model' or (parallel and model.use_reliability):
         model.eval()
         masked = data[:1].expand(2, -1, -1, -1, -1).clone()
         masked[0, :, 20:70] = 0
@@ -164,7 +175,7 @@ def json_write(path, content):
         temporary.unlink(missing_ok=True)
 
 
-def train(config, data_sha256, revision, *, preset):
+def train(config, data_sha256, revision, *, preset, run_smoke=True, timeout=None):
     import yaml
 
     work = Path(config['work_dir'])
@@ -188,18 +199,19 @@ def train(config, data_sha256, revision, *, preset):
         # A failed CUDA probe leaves the training directory available for a retry.
         subprocess.run([sys.executable, str(ROOT / 'main.py'), '--help'], cwd=ROOT,
                        stdout=subprocess.DEVNULL, check=True)
-        probe = [sys.executable, '-u', str(Path(__file__).resolve()), '--smoke-only',
-                 '--device', str(config['device'][0]), '--batch-size', str(config['batch_size'])]
-        if preset != 'standard':
-            probe.append(f'--{preset}')
-        subprocess.run(probe, cwd=ROOT, check=True)
+        if run_smoke:
+            probe = [sys.executable, '-u', str(Path(__file__).resolve()), '--smoke-only',
+                     '--device', str(config['device'][0]), '--batch-size', str(config['batch_size'])]
+            if preset != 'standard':
+                probe.append(f'--{preset}')
+            subprocess.run(probe, cwd=ROOT, check=True)
         work.mkdir()
         snapshot.write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
         training_log = work / 'training_console.log'
         print(f'Training log: {training_log}', flush=True)
         with training_log.open('w', encoding='utf-8') as console:
             subprocess.run([sys.executable, '-u', str(ROOT / 'main.py'), '--config', str(snapshot)],
-                           cwd=ROOT, stdout=console, stderr=subprocess.STDOUT, check=True)
+                           cwd=ROOT, stdout=console, stderr=subprocess.STDOUT, check=True, timeout=timeout)
         saved = None
 
     matches = list(work.glob(f'runs-{config["num_epoch"]}-*.pt'))
@@ -268,7 +280,8 @@ def evaluate_top1(model, dataset, config, device, *, show_progress=False):
     return 100 * hits.item() / total
 
 
-def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoint=None, reference_windows=None):
+def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoint=None, reference_windows=None,
+             frame_counts=None, model_name=None):
     import numpy as np
     import torch
 
@@ -278,9 +291,11 @@ def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoi
     model, feeder, device = load_evaluation(config, checkpoint or receipt['checkpoint'])
     clean_only = not mask_all_copies and preset in (
         'clean-12', 'clean-18', 'clean-24', 'continue-clean-20', 'rotate-clean-18')
-    frame_counts = (0,) if clean_only else FRAME_COUNTS
+    if frame_counts is None:
+        frame_counts = (0,) if clean_only else FRAME_COUNTS
     mask_seeds = MASK_SEEDS[:1] if preset == 'one-hour' or mask_all_copies else MASK_SEEDS
-    model_name = preset if preset in READOUT_PRESETS or preset == CTRGCN_24 else 'ctrgcn_mamba_frame300'
+    if model_name is None:
+        model_name = preset if preset in READOUT_PRESETS or preset == CTRGCN_24 else 'ctrgcn_mamba_frame300'
     fixed = {}
     if reference_windows is not None:
         with np.load(reference_windows, allow_pickle=False) as archive:

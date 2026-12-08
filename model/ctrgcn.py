@@ -307,8 +307,8 @@ class Model(nn.Module):
         else:
             self.drop_out = lambda x: x
 
-    def forward_features(self, x):
-        """Return unpooled backbone features as (N, M, C, T, V)."""
+    def forward_features(self, x, *, return_early=False):
+        """Return (N, M, C, T, V) features and optionally the output of l7."""
         if len(x.shape) == 3:
             N, T, VC = x.shape
             x = x.view(N, T, self.num_point, -1).permute(0, 3, 1, 2).contiguous().unsqueeze(-1)
@@ -324,14 +324,15 @@ class Model(nn.Module):
         x = self.l5(x)
         x = self.l6(x)
         x = self.l7(x)
+        early = x if return_early else None
         x = self.l8(x)
         x = self.l9(x)
         x = self.l10(x)
 
-        return x.view(N, M, x.size(1), x.size(2), x.size(3))
+        final = x.view(N, M, x.size(1), x.size(2), x.size(3))
+        return (final, early) if return_early else final
 
-    def forward(self, x):
-        x = self.forward_features(x)
+    def classify_features(self, x):
         N, M, c_new, _, _ = x.shape
         # N*M,C,T,V
         x = x.view(N, M, c_new, -1)
@@ -339,3 +340,6 @@ class Model(nn.Module):
         x = self.drop_out(x)
 
         return self.fc(x)
+
+    def forward(self, x):
+        return self.classify_features(self.forward_features(x))
