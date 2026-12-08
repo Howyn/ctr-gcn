@@ -34,7 +34,7 @@ def features_and_missing(raw, start, count, *, mask_all_copies=False):
     return features, missing
 
 
-def interpolate_xyz(xyz, visible, missing, source):
+def interpolate_xyz(xyz, visible, missing, source, *, distances=None):
     """Fill bounded gaps in one original sequence, then replicate its time indices."""
     length = int(source.max()) + 1
     available = visible[:length].copy()
@@ -51,11 +51,15 @@ def interpolate_xyz(xyz, visible, missing, source):
         person_xyz = xyz[:, :length, :, person]
         person_xyz[:, targets] = (1 - fraction) * person_xyz[:, left] + fraction * person_xyz[:, right]
         available[targets, person] = True
+        if distances is not None:
+            distances[targets, person] = np.minimum(targets - left, right - targets)
     xyz[:] = xyz[:, :length][:, source]
+    if distances is not None:
+        distances[:] = distances[source]
     return available[source]
 
 
-def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=False):
+def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=False, distances=None):
     if count not in FRAME_COUNTS or not 0 <= start <= OCCLUSION_PREFIX - count:
         raise ValueError(f'Invalid frame window: start={start}, count={count}')
 
@@ -78,7 +82,9 @@ def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=Fal
     xyz, relative, motion = features[:3], features[3:6], features[6:]
     xyz[:] = raw[:, source]
     xyz *= visible[:, None, :]
-    available = interpolate_xyz(xyz, visible, missing, source) if interpolate and count else visible
+    available = visible
+    if interpolate and count:
+        available = interpolate_xyz(xyz, visible, missing, source, distances=distances)
     relative[:] = xyz - xyz[:, :, REFERENCE_JOINT:REFERENCE_JOINT + 1]
     motion[:, :-1] = xyz[:, 1:] - xyz[:, :-1]
     motion[:, :-1] *= (available[1:] & available[:-1])[:, None, :]
@@ -124,13 +130,20 @@ class OccludedFrames(Dataset):
 
 
 class InterpolatedFrames(OccludedFrames):
-    def __init__(self, feeder, starts, count, *, include_observed=False):
+    def __init__(self, feeder, starts, count, *, include_observed=False, include_distances=False):
         super().__init__(feeder, starts, count, mask_all_copies=True)
         self.include_observed = include_observed
+        self.include_distances = include_distances
 
     def __getitem__(self, index):
         raw = self.feeder.raw_sample(index)
+        # A positive entry marks a filled pose and counts frames to its nearest real anchor.
+        distances = np.zeros((ALIGNED_FRAMES, raw.shape[3]), dtype=np.float32) if self.include_distances else None
         data, _, observed = _frame_features(raw, self.starts[index], self.count,
-                                            mask_all_copies=True, interpolate=True)
+                                            mask_all_copies=True, interpolate=True, distances=distances)
         sample = (data, self.feeder.label[index], index)
-        return (*sample, observed) if self.include_observed else sample
+        if self.include_observed:
+            sample = (*sample, observed)
+        if distances is not None:
+            sample = (*sample, distances.T)
+        return sample

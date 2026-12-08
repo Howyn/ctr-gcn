@@ -18,7 +18,9 @@ class EarlyMambaBranch(nn.Module):
         nn.init.zeros_(self.project.weight)
 
     def forward(self, tokens, people, reliability=None):
-        features = self.mamba(self.norm(tokens))
+        return self.readout(self.mamba(self.norm(tokens)), people, reliability)
+
+    def readout(self, features, people, reliability=None):
         features = features.unflatten(0, (-1, people))
         if reliability is None:
             pooled = features.mean(dim=2).mean(dim=1)
