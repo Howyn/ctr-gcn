@@ -217,10 +217,8 @@ def train(config, data_sha256, revision, *, preset):
     return receipt
 
 
-def load_evaluation(config, checkpoint):
+def load_evaluation_model(config, checkpoint):
     import torch
-
-    from feeders.feeder_ntu_frame300 import Feeder
 
     device = torch.device('cuda', config['device'][0])
     torch.set_num_threads(config['cpu_threads'])
@@ -229,6 +227,13 @@ def load_evaluation(config, checkpoint):
     torch.backends.cudnn.benchmark = config['fast']
     model = configured_model(config).to(device).eval()
     model.load_state_dict(torch.load(checkpoint, map_location='cpu', weights_only=True), strict=True)
+    return model, device
+
+
+def load_evaluation(config, checkpoint):
+    from feeders.feeder_ntu_frame300 import Feeder
+
+    model, device = load_evaluation_model(config, checkpoint)
     feeder = Feeder(**config['test_feeder_args'])
     if len(feeder) != SPLIT_SIZES['test']:
         raise ValueError('Expected the complete NTU60 X-Sub test split.')
