@@ -50,6 +50,13 @@ def load_repairs(run_root, model, checkpoint, saved):
     return repairs, receipts
 
 
+def interpolated_logits(model, repairs, data, distances):
+    backbone, tokens, original = branch_inputs(model, data)
+    gap_weight = token_fraction(distances > 0, tokens)
+    features = [original, *(repairs[direction](tokens, original, gap_weight) for direction in REPAIR_DIRS)]
+    return torch.stack([classify_branch(model, backbone, item, data.shape[-1]) for item in features])
+
+
 def compare(model, repairs, dataset, config, device):
     loader = DataLoader(dataset, batch_size=config['test_batch_size'], shuffle=False,
                         num_workers=config['num_worker'], pin_memory=True)
@@ -59,10 +66,7 @@ def compare(model, repairs, dataset, config, device):
     with torch.inference_mode(), torch.autocast('cuda', dtype=torch.float16, enabled=config['amp']):
         for step, (data, target, _, distances) in enumerate(loader, 1):
             data, target, distances = (x.to(device, non_blocking=True) for x in (data, target, distances))
-            backbone, tokens, original = branch_inputs(model, data)
-            gap_weight = token_fraction(distances > 0, tokens)
-            features = [original, *(repairs[direction](tokens, original, gap_weight) for direction in REPAIR_DIRS)]
-            logits = torch.stack([classify_branch(model, backbone, item, data.shape[-1]) for item in features])
+            logits = interpolated_logits(model, repairs, data, distances)
             finite &= torch.isfinite(logits).all()
             plain, forward, bidirectional = logits.argmax(dim=2) == target
             counts += torch.stack((plain.sum(), forward.sum(), bidirectional.sum(),
