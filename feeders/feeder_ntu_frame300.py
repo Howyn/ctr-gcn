@@ -59,7 +59,8 @@ def interpolate_xyz(xyz, visible, missing, source, *, distances=None):
     return available[source]
 
 
-def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=False, distances=None):
+def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=False, distances=None,
+                    return_source=False):
     if count not in FRAME_COUNTS or not 0 <= start <= OCCLUSION_PREFIX - count:
         raise ValueError(f'Invalid frame window: start={start}, count={count}')
 
@@ -89,7 +90,8 @@ def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=Fal
     motion[:, :-1] = xyz[:, 1:] - xyz[:, :-1]
     motion[:, :-1] *= (available[1:] & available[:-1])[:, None, :]
     motion[:, -1] = 0
-    return features, missing, visible.T
+    result = features, missing, visible.T
+    return (*result, source) if return_source else result
 
 
 class Feeder(JointFeeder):
@@ -135,6 +137,23 @@ def interpolated_features(raw, start, count, *, include_distances=False):
     data, _, observed = _frame_features(raw, start, count, mask_all_copies=True, interpolate=True,
                                         distances=distances)
     return data, observed, None if distances is None else distances.T
+
+
+def visible_evidence_features(raw, start, count):
+    """Return the ordinary interpolated input and the side branch's original observations."""
+    distances = np.zeros((ALIGNED_FRAMES, raw.shape[3]), dtype=np.float32)
+    data, missing, observed, source = _frame_features(
+        raw, start, count, mask_all_copies=True, interpolate=True, distances=distances, return_source=True)
+    repaired = distances.T > 0
+    length = int(source.max()) + 1
+    # Keep a single copy of every real time instant. No motion may cross the repeat boundary.
+    original = np.arange(ALIGNED_FRAMES) < length
+    observed = observed & original
+    missing = missing & original
+    hidden = missing[None, :] & observed.any(axis=1, keepdims=True)
+    unresolved = np.count_nonzero(hidden & ~repaired)
+    gate = np.float32(unresolved / max(1, np.count_nonzero(hidden)))
+    return data, repaired, observed, gate
 
 
 class InterpolatedFrames(OccludedFrames):
