@@ -8,8 +8,9 @@ from torch.nn import functional as F
 
 
 class BidirectionalGapRepair(nn.Module):
-    def __init__(self, branch):
+    def __init__(self, branch, *, use_reverse=True):
         super().__init__()
+        self.use_reverse = use_reverse
         self.norm = deepcopy(branch.norm)
         self.mamba = deepcopy(branch.mamba)
         channels = branch.project.in_features
@@ -20,8 +21,9 @@ class BidirectionalGapRepair(nn.Module):
     def forward(self, tokens, features, gap_weight):
         normalized = self.norm(tokens)
         forward = self.mamba(normalized)
-        backward = self.mamba(normalized.flip(1)).flip(1)
-        delta = self.project(torch.cat((forward, backward), dim=-1))
+        # The forward control uses the current token in the second projection slot.
+        context = self.mamba(normalized.flip(1)).flip(1) if self.use_reverse else normalized
+        delta = self.project(torch.cat((forward, context), dim=-1))
         return features + delta * gap_weight[..., None].to(delta.dtype)
 
 

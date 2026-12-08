@@ -1,4 +1,4 @@
-"""Train a bidirectional Mamba gap repair branch on a frozen NTU60 checkpoint."""
+"""Train a Mamba gap repair branch on a frozen NTU60 checkpoint."""
 
 import argparse
 from pathlib import Path
@@ -124,9 +124,10 @@ def run(args):
     torch.manual_seed(config['seed'])
     model, device = load_evaluation_model(config, checkpoint)
     model.requires_grad_(False)
-    repair = BidirectionalGapRepair(model.temporal_branch)
+    repair = BidirectionalGapRepair(model.temporal_branch, use_reverse=args.direction == 'bidirectional')
     args.out.mkdir(parents=True, exist_ok=False)
     print(f'Loaded frozen checkpoint: {checkpoint}', flush=True)
+    print(f'Repair scan: {args.direction}.', flush=True)
     train_set = Feeder(**dict(config['train_feeder_args'], data_path=str(args.data)))
     if train_set.split != 'train' or len(train_set) != SPLIT_SIZES['train']:
         raise ValueError('Expected the full NTU60 X-Sub training split.')
@@ -158,7 +159,7 @@ def run(args):
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     json_write(args.out / 'metadata.json', dict(
         git_commit=revision, checkpoint=receipt, repair_sha256=digest(weights),
-        repair_epochs=REPAIR_EPOCHS, train_seed=config['seed'], optimizer='AdamW',
+        repair_epochs=REPAIR_EPOCHS, direction=args.direction, train_seed=config['seed'], optimizer='AdamW',
         learning_rate=LEARNING_RATE, weight_decay=WEIGHT_DECAY,
         train_frame_counts=OCCLUSION_LEVELS[1:], test_frame_counts=FRAME_COUNTS,
         mask_policy='all_copies', mask_seed=seed, source_windows_sha256=saved['artifacts']['windows.npz'],
@@ -170,13 +171,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
     parser.add_argument('--run', type=Path, default=DEFAULT_OUT.parent / 'frame300_parallel8' / 'parallel_mamba')
-    parser.add_argument('--out', type=Path, default=DEFAULT_OUT.parent / 'frame300_parallel8' / 'gap_repair')
+    parser.add_argument('--out', type=Path)
     parser.add_argument('--device', type=int, default=0)
+    parser.add_argument('--direction', choices=('bidirectional', 'forward'), default='bidirectional',
+                        help='Compare a reverse scan with a local-token branch at the same projection width.')
     args = parser.parse_args()
     if args.device < 0:
         parser.error('Device must be nonnegative.')
     args.data = args.data.resolve(strict=True)
     args.run = args.run.resolve(strict=True)
+    if args.out is None:
+        name = 'gap_repair' if args.direction == 'bidirectional' else 'gap_repair_forward'
+        args.out = DEFAULT_OUT.parent / 'frame300_parallel8' / name
     args.out = args.out.resolve()
     if args.out.exists():
         parser.error(f'Output already exists: {args.out}')
