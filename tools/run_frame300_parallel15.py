@@ -1,4 +1,4 @@
-"""Train the matched 15-epoch NTU60 baselines and two frozen-backbone refinements."""
+"""Train the matched 15-epoch baselines and two frozen-backbone refinements."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,13 +17,13 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS, Feeder, InterpolatedFrames
+from feeders.feeder_ntu_frame300 import FRAME_COUNTS, MASK_SEEDS, InterpolatedFrames, window_starts
 from model.ctrgcn_mamba_gap_repair import BidirectionalGapRepair
 from model.ctrgcn_visible_evidence import VisibleEvidence
 from tools.autodl_shutdown import check_shutdown_command, digest, request_shutdown
 from tools.run_frame300_baseline import (
-    CTRGCN_24, DEFAULT_OUT, SHUTDOWN, SPLIT_SIZES, evaluate, evaluate_top1, json_write, load_completed_evaluation,
-    load_evaluation_model, train, verify_all_copies_report,
+    CTRGCN_24, DEFAULT_OUT, SHUTDOWN, SPLIT_SIZES, configured_feeder, evaluate, evaluate_top1, json_write,
+    load_completed_evaluation, load_evaluation_model, train, verify_all_copies_report,
 )
 from tools.run_frame300_gap_repair import (
     LEARNING_RATE as REPAIR_LR, REPAIR_EPOCHS, WEIGHT_DECAY as REPAIR_WD, RepairTrainingPairs, train as train_repair,
@@ -43,9 +44,17 @@ FINAL_MODELS = ('ctrgcn_zero', 'ctrgcn_interp', 'parallel_mamba_zero', 'parallel
                 'bidirectional_repair', 'bidirectional_repair_visible_evidence')
 
 
-def train_backbone(args, variant, data_sha256, revision, windows, source_window_hash):
+def backbone_config(args, variant):
     config = suite_config(args, variant)
     config.update(num_epoch=EPOCHS, step=STEPS)
+    if args.ntu120_xset:
+        config['feeder'] = 'feeders.feeder_ntu120_frame300.Feeder'
+        config['model_args']['num_class'] = 120
+    return config
+
+
+def train_backbone(args, variant, data_sha256, revision, windows, source_window_hash):
+    config = backbone_config(args, variant)
     stage = args.out / variant
     stage.mkdir(exist_ok=True)
     print(f'{variant}: training {EPOCHS} clean epochs from scratch.', flush=True)
@@ -53,9 +62,11 @@ def train_backbone(args, variant, data_sha256, revision, windows, source_window_
     report = stage / 'results'
     if not report.exists():
         evaluate(config, receipt, report, preset=variant, mask_all_copies=True,
-                 reference_windows=windows, frame_counts=FRAME_COUNTS, model_name=variant)
+                 reference_windows=windows, frame_counts=FRAME_COUNTS, model_name=variant,
+                 test_samples=args.split_sizes['test'], split_name=args.split_name)
     metadata = verify_all_copies_report(report, receipt)
-    if metadata['source_windows_sha256'] != source_window_hash or metadata['scores']['model'] != variant:
+    if (metadata['source_windows_sha256'] != source_window_hash or metadata['scores']['model'] != variant
+            or metadata['split'] != f'{args.split_name} test' or metadata['samples'] != args.split_sizes['test']):
         raise ValueError(f'Backbone evaluation provenance does not match: {report}')
     print(f'{variant}: clean Top-1 {metadata["scores"]["frames_0"]:.3f}%.', flush=True)
     return config, receipt, metadata
@@ -89,22 +100,38 @@ def fitted_branch(path, module, expected, fit):
     return module.eval().requires_grad_(False), record
 
 
-def checked_test(config, window_file):
-    test = Feeder(**config['test_feeder_args'])
-    if len(test) != SPLIT_SIZES['test'] or test.split != 'test':
-        raise ValueError('Expected the full NTU60 X-Sub test split.')
+def checked_test(config, window_file, *, test_samples=SPLIT_SIZES['test']):
+    test = configured_feeder(config, 'test')
+    if len(test) != test_samples or test.split != 'test':
+        raise ValueError(f'Expected all {test_samples} test samples.')
     with np.load(window_file, allow_pickle=False) as archive:
         np.testing.assert_array_equal(archive['samples'], test.sample_name)
         windows = {count: archive[f'frames_{count}_seed_{SEED}'] for count in FRAME_COUNTS}
     return test, windows
 
 
-def run(args):
-    if args.shutdown:
-        check_shutdown_command(SHUTDOWN)
-    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    print('Checking dataset and existing six-level mask file.', flush=True)
-    data_sha256 = digest(args.data, show_progress=True)
+def reference_windows(args, data_sha256):
+    if args.ntu120_xset:
+        config = backbone_config(args, 'ctrgcn')
+        train_set = configured_feeder(config, 'train')
+        test = configured_feeder(config, 'test')
+        if len(train_set) != args.split_sizes['train'] or len(test) != args.split_sizes['test']:
+            raise ValueError('Expected the full NTU120 X-Set splits.')
+        windows = dict(samples=test.sample_name, **{f'frames_{n}_seed_{SEED}': window_starts(len(test), n, SEED)
+                                                   for n in FRAME_COUNTS})
+        window_file = args.out / 'reference_windows.npz'
+        if window_file.exists():
+            with np.load(window_file, allow_pickle=False) as saved:
+                for key, values in windows.items():
+                    np.testing.assert_array_equal(saved[key], values)
+        else:
+            with tempfile.TemporaryDirectory(dir=args.out) as directory:
+                temporary = Path(directory) / window_file.name
+                np.savez_compressed(temporary, **windows)
+                temporary.replace(window_file)
+        print(f'Shared {args.split_name} windows: {window_file}', flush=True)
+        return window_file, digest(window_file)
+
     reference = SimpleNamespace(out=args.reference_run, data=args.data, device=args.device, batch_size=None)
     reference_config, reference_receipt, _, _ = load_completed_evaluation(reference, data_sha256=data_sha256)
     report = args.reference_run / 'results'
@@ -112,8 +139,16 @@ def run(args):
     if (reference_receipt['epoch'] != 24 or reference_config['model'] != 'model.ctrgcn.Model'
             or mask_metadata['scores']['model'] != CTRGCN_24):
         raise ValueError('Expected the archived CTR-GCN mask reference.')
-    window_file = report / 'windows.npz'
-    window_hash = mask_metadata['artifacts']['windows.npz']
+    return report / 'windows.npz', mask_metadata['artifacts']['windows.npz']
+
+
+def run(args):
+    if args.shutdown:
+        check_shutdown_command(SHUTDOWN)
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    print(f'Checking {args.split_name} data and six-level mask file.', flush=True)
+    data_sha256 = digest(args.data, show_progress=True)
+    window_file, window_hash = reference_windows(args, data_sha256)
 
     for variant in BACKBONES:
         work_dir = args.out / variant / 'train'
@@ -121,13 +156,18 @@ def run(args):
             raise RuntimeError(f'Unfinished backbone training at {work_dir}.')
         if not work_dir.exists():
             print(f'CUDA preflight: {variant}.', flush=True)
-            subprocess.run([sys.executable, '-u', str(ROOT / 'tools/run_frame300_parallel_suite.py'),
-                            '--smoke-model', variant, '--device', str(args.device)], cwd=ROOT, check=True)
+            if args.ntu120_xset:
+                subprocess.run([sys.executable, '-u', '-c', 'import json, sys; '
+                                'from tools.run_frame300_baseline import smoke; smoke(json.load(sys.stdin))'],
+                               input=json.dumps(backbone_config(args, variant)), text=True, cwd=ROOT, check=True)
+            else:
+                subprocess.run([sys.executable, '-u', str(ROOT / 'tools/run_frame300_parallel_suite.py'),
+                                '--smoke-model', variant, '--device', str(args.device)], cwd=ROOT, check=True)
 
     stages = {variant: train_backbone(args, variant, data_sha256, revision, window_file, window_hash)
               for variant in BACKBONES}
     config, receipt, _ = stages['parallel_mamba']
-    test, windows = checked_test(config, window_file)
+    test, windows = checked_test(config, window_file, test_samples=args.split_sizes['test'])
 
     interpolation_file = args.out / 'interpolation.json'
     interpolation_inputs = dict(window_sha256=window_hash, checkpoints={
@@ -151,9 +191,9 @@ def run(args):
     torch.manual_seed(config['seed'])
     model, device = load_evaluation_model(config, receipt['checkpoint'])
     model.requires_grad_(False)
-    train_set = Feeder(**dict(config['train_feeder_args'], data_path=str(args.data)))
-    if train_set.split != 'train' or len(train_set) != SPLIT_SIZES['train']:
-        raise ValueError('Expected the full NTU60 X-Sub training split.')
+    train_set = configured_feeder(config, 'train')
+    if train_set.split != 'train' or len(train_set) != args.split_sizes['train']:
+        raise ValueError(f'Expected the full {args.split_name} training split.')
     repair = BidirectionalGapRepair(model.temporal_branch)
     settings = dict(backbone=receipt, source_windows_sha256=window_hash, git_commit=revision,
                     train_seed=config['seed'], optimizer='AdamW')
@@ -171,7 +211,7 @@ def run(args):
         lambda: train_auxiliary(model, repair, auxiliary, TrainingEvidence(train_set), config, device))
     del train_set
 
-    test, windows = checked_test(config, window_file)
+    test, windows = checked_test(config, window_file, test_samples=args.split_sizes['test'])
     rows = []
     for count in FRAME_COUNTS:
         print(f'Final table: evaluating {count} masked frames.', flush=True)
@@ -195,7 +235,7 @@ def run(args):
         raise ValueError('The archived window file failed verification.')
     files = ('summary.csv', 'comparison.csv', 'interpolation.json', 'windows.npz')
     json_write(args.out / 'suite.json', dict(
-        git_commit=revision, backbone_epochs=EPOCHS, lr_steps=STEPS, batch_size=BATCH_SIZE,
+        git_commit=revision, split=args.split_name, backbone_epochs=EPOCHS, lr_steps=STEPS, batch_size=BATCH_SIZE,
         mask_seed=SEED, frame_counts=FRAME_COUNTS, mask_policy='all_copies', source_windows_sha256=window_hash,
         backbones={variant: stages[variant][2] for variant in BACKBONES},
         gap_repair=repair_receipt, visible_evidence=auxiliary_receipt,
@@ -212,18 +252,29 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data', type=Path, default=ROOT / 'data/ntu/NTU60_CS.npz')
-    parser.add_argument('--out', type=Path, default=DEFAULT_OUT.parent / 'frame300_parallel15')
+    parser.add_argument('--ntu120-xset', action='store_true', help='Use the official NTU120 cross-setup split.')
+    parser.add_argument('--data', type=Path, help='Input archive. For NTU120, use the prepared X-Sub Frame300 archive.')
+    parser.add_argument('--out', type=Path)
     parser.add_argument('--reference-run', type=Path, default=DEFAULT_OUT.with_name('ctrgcn_frame300_clean24'))
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--shutdown', action='store_true')
     args = parser.parse_args()
     if not sys.platform.startswith('linux') or args.device < 0:
         parser.error('Use the Linux CUDA environment and a nonnegative device index.')
+    args.split_name, args.split_sizes = 'NTU60 X-Sub', SPLIT_SIZES
+    if args.ntu120_xset:
+        from feeders.feeder_ntu120_frame300 import SPLIT_SIZES as NTU120_SIZES
+
+        args.split_name, args.split_sizes = 'NTU120 X-Set', NTU120_SIZES
+        args.data = args.data or ROOT / 'data/ntu120/NTU120_CSub_frame300.npz'
+        args.out = args.out or ROOT / 'work_dir/ntu120/xset/frame300_parallel15'
+    else:
+        args.data = args.data or ROOT / 'data/ntu/NTU60_CS.npz'
+        args.out = args.out or DEFAULT_OUT.parent / 'frame300_parallel15'
+        args.reference_run = args.reference_run.resolve(strict=True)
     args.data = args.data.resolve(strict=True)
-    args.reference_run = args.reference_run.resolve(strict=True)
     args.out = args.out.resolve()
-    if args.out == args.reference_run or args.reference_run in args.out.parents:
+    if not args.ntu120_xset and (args.out == args.reference_run or args.reference_run in args.out.parents):
         parser.error('Choose an output directory outside the mask reference run.')
     args.out.mkdir(parents=True, exist_ok=True)
 

@@ -203,12 +203,12 @@ def get_indices(performer, setup, evaluation='CSub'):
         # Get indices of test data
         for idx in test_ids:
             temp = np.where(performer == idx)[0]  # 0-based index
-            test_indices = np.hstack((test_indices, temp)).astype(np.int)
+            test_indices = np.hstack((test_indices, temp)).astype(int)
 
         # Get indices of training data
         for train_id in train_ids:
             temp = np.where(performer == train_id)[0]  # 0-based index
-            train_indices = np.hstack((train_indices, temp)).astype(np.int)
+            train_indices = np.hstack((train_indices, temp)).astype(int)
     else:  # Cross Setup (Setup IDs)
         train_ids = [i for i in range(1, 33) if i % 2 == 0]  # Even setup
         test_ids = [i for i in range(1, 33) if i % 2 == 1]  # Odd setup
@@ -216,12 +216,12 @@ def get_indices(performer, setup, evaluation='CSub'):
         # Get indices of test data
         for test_id in test_ids:
             temp = np.where(setup == test_id)[0]  # 0-based index
-            test_indices = np.hstack((test_indices, temp)).astype(np.int)
+            test_indices = np.hstack((test_indices, temp)).astype(int)
 
         # Get indices of training data
         for train_id in train_ids:
             temp = np.where(setup == train_id)[0]  # 0-based index
-            train_indices = np.hstack((train_indices, temp)).astype(np.int)
+            train_indices = np.hstack((train_indices, temp)).astype(int)
 
     return train_indices, test_indices
 

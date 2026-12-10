@@ -242,13 +242,16 @@ def load_evaluation_model(config, checkpoint):
     return model, device
 
 
-def load_evaluation(config, checkpoint):
-    from feeders.feeder_ntu_frame300 import Feeder
+def configured_feeder(config, split):
+    module, name = config.get('feeder', 'feeders.feeder_ntu_frame300.Feeder').rsplit('.', 1)
+    return getattr(import_module(module), name)(**config[f'{split}_feeder_args'])
 
+
+def load_evaluation(config, checkpoint, *, test_samples=SPLIT_SIZES['test']):
     model, device = load_evaluation_model(config, checkpoint)
-    feeder = Feeder(**config['test_feeder_args'])
-    if len(feeder) != SPLIT_SIZES['test']:
-        raise ValueError('Expected the complete NTU60 X-Sub test split.')
+    feeder = configured_feeder(config, 'test')
+    if len(feeder) != test_samples:
+        raise ValueError(f'Expected {test_samples} samples in the complete test split.')
     return model, feeder, device
 
 
@@ -281,14 +284,14 @@ def evaluate_top1(model, dataset, config, device, *, show_progress=False):
 
 
 def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoint=None, reference_windows=None,
-             frame_counts=None, model_name=None):
+             frame_counts=None, model_name=None, test_samples=SPLIT_SIZES['test'], split_name='NTU60 X-Sub'):
     import numpy as np
     import torch
 
     from feeders.feeder_ntu_frame300 import (ALIGNED_FRAMES, FRAME_COUNTS, MASK_SEEDS, OCCLUSION_PREFIX,
                                             OccludedFrames, window_starts)
 
-    model, feeder, device = load_evaluation(config, checkpoint or receipt['checkpoint'])
+    model, feeder, device = load_evaluation(config, checkpoint or receipt['checkpoint'], test_samples=test_samples)
     clean_only = not mask_all_copies and preset in (
         'clean-12', 'clean-18', 'clean-24', 'continue-clean-20', 'rotate-clean-18')
     if frame_counts is None:
@@ -327,7 +330,7 @@ def evaluate(config, receipt, report, *, preset, mask_all_copies=False, checkpoi
         provenance = {} if reference_windows is None else {'source_windows_sha256': digest(reference_windows)}
         json_write(temporary / 'baseline.json', dict(receipt, scores=run_rows[0], artifacts=artifacts,
                    aligned_frames=ALIGNED_FRAMES, occlusion_prefix=OCCLUSION_PREFIX, frame_counts=frame_counts,
-                   mask_seeds=() if clean_only else mask_seeds, split='NTU60 X-Sub test', samples=len(feeder),
+                   mask_seeds=() if clean_only else mask_seeds, split=f'{split_name} test', samples=len(feeder),
                    mask_policy='all_copies' if mask_all_copies else 'window_only',
                    gpu=torch.cuda.get_device_name(device), torch_version=str(torch.__version__), **provenance))
         temporary.rename(report)
