@@ -26,7 +26,7 @@ selected = [node for node in tree.body if isinstance(node, ast.FunctionDef)
 processor = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                  and node.name == 'Processor')
 processor.body = [node for node in processor.body if isinstance(node, ast.FunctionDef)
-                  and node.name in ('initialize_prior_best', 'start')]
+                  and node.name in ('initialize_prior_best', 'start', 'adjust_learning_rate')]
 selected.append(processor)
 namespace = dict(os=os, re=re, torch=torch, nn=nn, np=np, random=random,
                  shutil=shutil, OrderedDict=OrderedDict, glob=__import__('glob'))
@@ -36,6 +36,31 @@ checkpoint_position = namespace['checkpoint_position']
 
 
 class ResumeTrainingTests(unittest.TestCase):
+    def test_thirty_epoch_schedule_and_saved_weights(self):
+        from tools.run_frame300_parallel30 import experiments
+        from tools.run_frame300_parallel15 import BACKBONES, backbone_config
+
+        for job in experiments(0):
+            for variant in BACKBONES:
+                config = backbone_config(job, variant)
+                self.assertEqual(config['model_args']['num_class'], 120 if job.ntu120_xset else 60)
+                self.assertEqual(config['batch_size'], 32)
+                proc = self.processor
+                proc.arg = SimpleNamespace(**config)
+                proc.optimizer = SimpleNamespace(param_groups=[{}])
+                rates, saved = [], []
+
+                def train(epoch, save_model):
+                    proc.adjust_learning_rate(epoch)
+                    rates.append(proc.optimizer.param_groups[0]['lr'])
+                    if save_model:
+                        saved.append(epoch + 1)
+
+                proc.train = train
+                proc.start()
+                self.assertEqual(saved, [24, 26, 28, 30])
+                np.testing.assert_allclose(rates, [.0125] + [.025] * 17 + [.0025] * 8 + [.00025] * 4)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

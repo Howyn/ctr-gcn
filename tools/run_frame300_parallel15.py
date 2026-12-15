@@ -1,4 +1,4 @@
-"""Train the matched 15-epoch baselines and two frozen-backbone refinements."""
+"""Matched backbone and frozen-branch experiments. The standalone entry runs 15 epochs."""
 
 import argparse
 import json
@@ -38,6 +38,7 @@ from tools.run_frame_occlusion import summarize, write_csv
 
 EPOCHS = 15
 STEPS = [9, 13]
+EXTRA_CHECKPOINTS = [24, 26, 28]
 SEED = MASK_SEEDS[0]
 BACKBONES = ('ctrgcn', 'parallel_mamba')
 FINAL_MODELS = ('ctrgcn_zero', 'ctrgcn_interp', 'parallel_mamba_zero', 'parallel_mamba_interp',
@@ -46,7 +47,11 @@ FINAL_MODELS = ('ctrgcn_zero', 'ctrgcn_interp', 'parallel_mamba_zero', 'parallel
 
 def backbone_config(args, variant):
     config = suite_config(args, variant)
-    config.update(num_epoch=EPOCHS, step=STEPS)
+    if args.epochs == 30:
+        config.update(num_epoch=30, warm_up_epoch=2, step=[18, 26], base_lr=0.025,
+                      lr_decay_rate=0.1, checkpoint_epochs=EXTRA_CHECKPOINTS)
+    else:
+        config.update(num_epoch=EPOCHS, step=STEPS)
     if args.ntu120_xset:
         config['feeder'] = 'feeders.feeder_ntu120_frame300.Feeder'
         config['model_args']['num_class'] = 120
@@ -57,7 +62,8 @@ def train_backbone(args, variant, data_sha256, revision, windows, source_window_
     config = backbone_config(args, variant)
     stage = args.out / variant
     stage.mkdir(exist_ok=True)
-    print(f'{variant}: training {EPOCHS} clean epochs from scratch.', flush=True)
+    print(f'{variant}: {config["num_epoch"]} clean epochs, LR {config["base_lr"]}, '
+          f'warm-up {config["warm_up_epoch"]}, steps {config["step"]}.', flush=True)
     receipt = train(config, data_sha256, revision, preset=variant, run_smoke=False)
     report = stage / 'results'
     if not report.exists():
@@ -111,14 +117,30 @@ def checked_test(config, window_file, *, test_samples=SPLIT_SIZES['test']):
 
 
 def reference_windows(args, data_sha256):
-    if args.ntu120_xset:
+    if args.ntu120_xset or args.epochs == 30:
         config = backbone_config(args, 'ctrgcn')
         train_set = configured_feeder(config, 'train')
+        if len(train_set) != args.split_sizes['train']:
+            raise ValueError(f'Unexpected training split for {args.split_name}.')
+        del train_set
         test = configured_feeder(config, 'test')
-        if len(train_set) != args.split_sizes['train'] or len(test) != args.split_sizes['test']:
-            raise ValueError('Expected the full NTU120 X-Set splits.')
+        if len(test) != args.split_sizes['test']:
+            raise ValueError(f'Unexpected test split for {args.split_name}.')
         windows = dict(samples=test.sample_name, **{f'frames_{n}_seed_{SEED}': window_starts(len(test), n, SEED)
                                                    for n in FRAME_COUNTS})
+        if args.epochs == 30:
+            previous = args.out.with_name('frame300_parallel15')
+            if (previous / 'suite.json').is_file():
+                saved = json.loads((previous / 'suite.json').read_text(encoding='utf-8'))
+                path = previous / 'windows.npz'
+                if (saved['backbones']['parallel_mamba']['data_sha256'] != data_sha256
+                        or saved['artifacts']['windows.npz'] != digest(path)):
+                    raise ValueError(f'15-epoch data or window checksum mismatch: {previous}')
+                with np.load(path, allow_pickle=False) as archive:
+                    for key, values in windows.items():
+                        np.testing.assert_array_equal(archive[key], values)
+                print(f'Confirmed identical windows to the 15-epoch run: {path}', flush=True)
+                return path, saved['artifacts']['windows.npz']
         window_file = args.out / 'reference_windows.npz'
         if window_file.exists():
             with np.load(window_file, allow_pickle=False) as saved:
@@ -142,10 +164,7 @@ def reference_windows(args, data_sha256):
     return report / 'windows.npz', mask_metadata['artifacts']['windows.npz']
 
 
-def run(args):
-    if args.shutdown:
-        check_shutdown_command(SHUTDOWN)
-    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+def prepare(args):
     print(f'Checking {args.split_name} data and six-level mask file.', flush=True)
     data_sha256 = digest(args.data, show_progress=True)
     window_file, window_hash = reference_windows(args, data_sha256)
@@ -156,16 +175,17 @@ def run(args):
             raise RuntimeError(f'Unfinished backbone training at {work_dir}.')
         if not work_dir.exists():
             print(f'CUDA preflight: {variant}.', flush=True)
-            if args.ntu120_xset:
-                subprocess.run([sys.executable, '-u', '-c', 'import json, sys; '
-                                'from tools.run_frame300_baseline import smoke; smoke(json.load(sys.stdin))'],
-                               input=json.dumps(backbone_config(args, variant)), text=True, cwd=ROOT, check=True)
-            else:
-                subprocess.run([sys.executable, '-u', str(ROOT / 'tools/run_frame300_parallel_suite.py'),
-                                '--smoke-model', variant, '--device', str(args.device)], cwd=ROOT, check=True)
+            subprocess.run([sys.executable, '-u', '-c', 'import json, sys; '
+                            'from tools.run_frame300_baseline import smoke; smoke(json.load(sys.stdin))'],
+                           input=json.dumps(backbone_config(args, variant)), text=True, cwd=ROOT, check=True)
+    return data_sha256, window_file, window_hash
 
-    stages = {variant: train_backbone(args, variant, data_sha256, revision, window_file, window_hash)
-              for variant in BACKBONES}
+
+def run_experiment(args, revision, data_sha256, window_file, window_hash):
+    stages = {}
+    for variant in BACKBONES:
+        torch.cuda.empty_cache()
+        stages[variant] = train_backbone(args, variant, data_sha256, revision, window_file, window_hash)
     config, receipt, _ = stages['parallel_mamba']
     test, windows = checked_test(config, window_file, test_samples=args.split_sizes['test'])
 
@@ -235,7 +255,8 @@ def run(args):
         raise ValueError('The archived window file failed verification.')
     files = ('summary.csv', 'comparison.csv', 'interpolation.json', 'windows.npz')
     json_write(args.out / 'suite.json', dict(
-        git_commit=revision, split=args.split_name, backbone_epochs=EPOCHS, lr_steps=STEPS, batch_size=BATCH_SIZE,
+        git_commit=revision, split=args.split_name, backbone_epochs=config['num_epoch'],
+        lr_steps=config['step'], warm_up_epoch=config['warm_up_epoch'], batch_size=BATCH_SIZE,
         mask_seed=SEED, frame_counts=FRAME_COUNTS, mask_policy='all_copies', source_windows_sha256=window_hash,
         backbones={variant: stages[variant][2] for variant in BACKBONES},
         gap_repair=repair_receipt, visible_evidence=auxiliary_receipt,
@@ -244,6 +265,22 @@ def run(args):
         row = by_variant[variant]
         print(f'{variant}: clean {row["frames_0"]:.3f}%, occluded mean {row["occluded_mean"]:.3f}%.', flush=True)
     print(f'Saved and verified final table: {args.out / "summary.csv"}', flush=True)
+    if args.epochs == 30:
+        from tools.run_frame300_visible_evidence_replication import replicate
+
+        out = args.out / 'visible_evidence_replication'
+        if not out.exists():
+            source = dict(split=args.split_name, backbone=receipt, gap_repair=repair_receipt,
+                          visible_evidence=auxiliary_receipt, windows_sha256=window_hash)
+            means = {name: row['occluded_mean'] for name, row in by_variant.items()}
+            replicate(out, config, model, repair, auxiliary, test, device, source, means)
+
+
+def run(args):
+    if args.shutdown:
+        check_shutdown_command(SHUTDOWN)
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    run_experiment(args, revision, *prepare(args))
     if args.shutdown:
         os.sync()
         print('Results saved. Requesting AutoDL shutdown.', flush=True)
@@ -252,6 +289,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.set_defaults(epochs=EPOCHS)
     parser.add_argument('--ntu120-xset', action='store_true', help='Use the official NTU120 cross-setup split.')
     parser.add_argument('--data', type=Path, help='Input archive. For NTU120, use the prepared X-Sub Frame300 archive.')
     parser.add_argument('--out', type=Path)

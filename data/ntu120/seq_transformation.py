@@ -5,8 +5,6 @@ import os.path as osp
 import numpy as np
 import pickle
 import logging
-import h5py
-from sklearn.model_selection import train_test_split
 
 root_path = './'
 stat_path = osp.join(root_path, 'statistics')
@@ -143,6 +141,8 @@ def split_train_val(train_indices, method='sklearn', ratio=0.05):
 
     """
     if method == 'sklearn':
+        from sklearn.model_selection import train_test_split
+
         return train_test_split(train_indices, test_size=ratio, random_state=10000)
     else:
         np.random.seed(10000)

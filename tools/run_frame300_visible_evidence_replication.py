@@ -60,7 +60,10 @@ def run(args):
     repair = repairs['bidirectional']
     auxiliary, source_metadata, saved_means = load_auxiliary(
         args.aux_run, model, device, receipt, saved, repair_receipts['bidirectional'])
+    replicate(args.out, config, model, repair, auxiliary, test, device, source_metadata, saved_means)
 
+
+def replicate(out, config, model, repair, auxiliary, test, device, source_metadata, saved_means):
     rows, windows = [], {}
     means = [mean_row(SEED, *(saved_means[name] for name in MODELS))]
     for seed in NEW_SEEDS:
@@ -87,7 +90,7 @@ def run(args):
                                 mean_delta_pp=mean(gains), min_delta_pp=min(gains), max_delta_pp=max(gains),
                                 mean_delta_without_interpolation_pp=mean(subset_gains) if subset_gains else ''))
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    with tempfile.TemporaryDirectory(dir=args.out.parent, prefix='.visible-evidence-replication-') as temp:
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix='.visible-evidence-replication-') as temp:
         report = Path(temp)
         write_csv(report / 'comparison.csv', rows)
         write_csv(report / 'mean_by_seed.csv', means)
@@ -98,11 +101,11 @@ def run(args):
             git_commit=revision, source=source_metadata, frame_counts=COUNTS,
             mask_seeds=NEW_SEEDS, mask_policy='all_copies',
             artifacts={name: digest(report / name) for name in files}))
-        report.rename(args.out)
+        report.rename(out)
     for row in means:
         print(f'Seed {row["mask_seed"]}: {row["base_occluded_mean"]:.3f}% to '
               f'{row["auxiliary_occluded_mean"]:.3f}% ({row["delta_pp"]:+.3f} pp).', flush=True)
-    print(f'Saved stability results: {args.out}', flush=True)
+    print(f'Saved stability results: {out}', flush=True)
 
 
 def main():

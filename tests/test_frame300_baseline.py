@@ -683,7 +683,7 @@ class Frame300BudgetTests(unittest.TestCase):
                     patch.object(baseline, 'train') as train, patch('torch.cuda.get_device_name', return_value='test GPU'):
                 baseline.run(args)
             train.assert_not_called()
-            load.assert_called_once_with({'seed': 1}, checkpoint)
+            load.assert_called_once_with({'seed': 1}, checkpoint, test_samples=baseline.SPLIT_SIZES['test'])
             self.assertFalse((out / 'results').exists())
             datasets = [call.args[1] for call in score.call_args_list]
             self.assertEqual([item.count for item in datasets], list(FRAME_COUNTS))

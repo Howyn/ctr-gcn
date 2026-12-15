@@ -97,6 +97,8 @@ def get_parser():
         '--phase', default='train', help='must be train or test')
     parser.add_argument('--train-final-only', action='store_true',
                         help='save the final epoch without loading the test split')
+    parser.add_argument('--checkpoint-epochs', type=int, nargs='*', default=[],
+                        help='additional 1-based epochs to save in train-final-only mode')
     parser.add_argument(
         '--save-score',
         type=str2bool,
@@ -502,7 +504,8 @@ class Processor():
         self.model.train()
         self.print_log('Training epoch: {}'.format(epoch + 1))
         loader = self.data_loader['train']
-        self.adjust_learning_rate(epoch)
+        lr = self.adjust_learning_rate(epoch)
+        self.print_log(f'Learning rate: {lr:g}')
 
         loss_value = []
         acc_value = []
@@ -704,8 +707,10 @@ class Processor():
             start_epoch = getattr(self.arg, 'start_epoch', 0)
             if start_epoch:
                 self.print_log('Continuing from model weights with a fresh optimizer, AMP scaler and RNG state.')
+            save_epochs = set(getattr(self.arg, 'checkpoint_epochs', ()))
+            save_epochs.add(self.arg.num_epoch)
             for epoch in range(start_epoch, self.arg.num_epoch):
-                self.train(epoch, save_model=epoch + 1 == self.arg.num_epoch)
+                self.train(epoch, save_model=epoch + 1 in save_epochs)
             self.print_log(f'Final checkpoint saved at epoch {self.arg.num_epoch}.')
         elif self.arg.phase == 'benchmark':
             self.benchmark()
