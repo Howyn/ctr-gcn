@@ -307,7 +307,7 @@ class Model(nn.Module):
         else:
             self.drop_out = lambda x: x
 
-    def forward_features(self, x, *, return_early=False):
+    def forward_features(self, x, *, return_early=False, refine=None):
         """Return (N, M, C, T, V) features and optionally the output of l7."""
         if len(x.shape) == 3:
             N, T, VC = x.shape
@@ -324,6 +324,8 @@ class Model(nn.Module):
         x = self.l5(x)
         x = self.l6(x)
         x = self.l7(x)
+        if refine is not None:
+            x = refine(x)
         early = x if return_early else None
         x = self.l8(x)
         x = self.l9(x)
