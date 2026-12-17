@@ -60,8 +60,8 @@ def interpolate_xyz(xyz, visible, missing, source, *, distances=None):
 
 
 def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=False, distances=None,
-                    return_source=False):
-    if count not in FRAME_COUNTS or not 0 <= start <= OCCLUSION_PREFIX - count:
+                    return_source=False, original_window=False):
+    if not original_window and (count not in FRAME_COUNTS or not 0 <= start <= OCCLUSION_PREFIX - count):
         raise ValueError(f'Invalid frame window: start={start}, count={count}')
 
     # CTR-GCN archives zero-fill absent actor slots. Test per actor rather than
@@ -70,6 +70,8 @@ def _frame_features(raw, start, count, *, mask_all_copies=False, interpolate=Fal
     frames = np.flatnonzero(observed.any(axis=1))
     if not frames.size:
         raise ValueError('Empty NTU skeleton sequence')
+    if original_window and (not mask_all_copies or count < 0 or not 0 <= start <= frames[-1] + 1 - count):
+        raise ValueError('Original-time windows must fit entirely inside the clip and mask all copies.')
     source = np.arange(ALIGNED_FRAMES) % (frames[-1] + 1)
     visible = observed[source]
     if mask_all_copies:

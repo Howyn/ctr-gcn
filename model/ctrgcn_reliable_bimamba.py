@@ -73,15 +73,22 @@ class Model(CTRGCN):
             projection = self.visible.classifier
             self.visible.classifier = nn.Sequential(nn.LayerNorm(projection.in_features), projection)
 
-    def forward(self, data, observed, confidence):
-        refine = None if self.repair is None else lambda x: self.repair(x, confidence)
+    def pooled_features(self, data, confidence):
+        refine = None if self.repair is None or confidence is None else lambda x: self.repair(x, confidence)
         features = self.forward_features(data, refine=refine)
-        pooled = features.mean(dim=(3, 4)).mean(dim=1)
+        return features.mean(dim=(3, 4)).mean(dim=1)
+
+    @staticmethod
+    def visible_weight(observed, confidence):
+        # Only people with real observations contribute to the support estimate.
+        people = observed.any(-1)
+        trust = (confidence[..., :2].amax(-1) * confidence[..., 2]).mean(-1)
+        deficit = ((1 - trust) * people).sum(1) / people.sum(1).clamp_min(1)
+        return .15 + .85 * (2 * deficit).clamp(0, 1)
+
+    def forward(self, data, observed, confidence):
+        pooled = self.pooled_features(data, confidence)
         if self.visible is not None:
-            # Only people with real observations contribute to the support estimate.
-            people = observed.any(-1)
-            trust = (confidence[..., :2].amax(-1) * confidence[..., 2]).mean(-1)
-            deficit = ((1 - trust) * people).sum(1) / people.sum(1).clamp_min(1)
-            weight = .15 + .85 * (2 * deficit).clamp(0, 1)
+            weight = self.visible_weight(observed, confidence)
             pooled = pooled + weight[:, None] * self.visible(data, observed)
         return self.fc(self.drop_out(pooled))
