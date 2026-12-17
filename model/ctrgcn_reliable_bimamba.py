@@ -15,7 +15,7 @@ PARTS = ((5, 6, 7, 8, 22, 23), (9, 10, 11, 12, 24, 25),
 
 
 class PartRepair(nn.Module):
-    def __init__(self, channels=128, width=64):
+    def __init__(self, channels=128, width=64, *, learn_missing=True):
         super().__init__()
         from mamba_ssm import Mamba
 
@@ -25,7 +25,7 @@ class PartRepair(nn.Module):
         self.register_buffer('pool', assignment / assignment.sum(0))
         self.register_buffer('part', assignment.argmax(dim=1))
         self.embed = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, width))
-        self.missing = nn.Parameter(torch.randn(width) * .02)
+        self.missing = nn.Parameter(torch.randn(width) * .02) if learn_missing else None
         self.mamba = Mamba(d_model=width, d_state=16, d_conv=4, expand=1)
         self.project = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, channels, bias=False))
         nn.init.zeros_(self.project[-1].weight)
@@ -38,7 +38,9 @@ class PartRepair(nn.Module):
         support = conf[..., :2].mean(2)
         writes = (conf[..., :2] * conf[..., 2:]).mean(2)
         tokens = (features @ self.pool).permute(0, 3, 2, 1)
-        tokens = self.embed(tokens) + (1 - writes.amax(-1))[:, None, :, None] * self.missing
+        tokens = self.embed(tokens)
+        if self.missing is not None:
+            tokens = tokens + (1 - writes.amax(-1))[:, None, :, None] * self.missing
         tokens = tokens.flatten(0, 1)
         fw, bw = writes.repeat_interleave(len(PARTS), 0).unbind(-1)
         # Both scans use identical parameters. Only the input-dependent B term

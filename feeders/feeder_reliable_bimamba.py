@@ -20,10 +20,10 @@ def training_probabilities(epoch):
     return (.30, .05, .10, .15, .20, .20)
 
 
-def inputs(raw, start, count):
+def inputs(raw, start, count, *, interpolate=True):
     distances = np.zeros((ALIGNED_FRAMES, raw.shape[3]), dtype=np.float32)
     data, _, observed, source = _frame_features(
-        raw, start, count, mask_all_copies=True, interpolate=True, distances=distances, return_source=True)
+        raw, start, count, mask_all_copies=True, interpolate=interpolate, distances=distances, return_source=True)
     length = int(source.max()) + 1
     visible = observed[:, :length]
     # Boundary evidence is computed on a single copy, before replicating it.

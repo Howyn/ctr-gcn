@@ -169,8 +169,14 @@ class CTRGC(nn.Module):
             elif isinstance(m, nn.BatchNorm2d):
                 bn_init(m, 1)
 
-    def forward(self, x, A=None, alpha=1):
-        x1, x2, x3 = self.conv1(x).mean(-2), self.conv2(x).mean(-2), self.conv3(x)
+    def forward(self, x, A=None, alpha=1, temporal_weight=None):
+        def reduce_time(values):
+            if temporal_weight is None:
+                return values.mean(-2)
+            # Per-person weights already sum to one over time.
+            return (values.float() * temporal_weight).sum(-2).to(values.dtype)
+
+        x1, x2, x3 = reduce_time(self.conv1(x)), reduce_time(self.conv2(x)), self.conv3(x)
         x1 = self.tanh(x1.unsqueeze(-1) - x2.unsqueeze(-2))
         x1 = self.conv4(x1) * alpha + (A.unsqueeze(0).unsqueeze(0) if A is not None else 0)  # N,C,V,V
         x1 = torch.einsum('ncuv,nctv->nctu', x1, x3)
@@ -232,14 +238,14 @@ class unit_gcn(nn.Module):
                 bn_init(m, 1)
         bn_init(self.bn, 1e-6)
 
-    def forward(self, x):
+    def forward(self, x, temporal_weight=None):
         y = None
         if self.adaptive:
             A = self.PA
         else:
             A = self.A.cuda(x.get_device())
         for i in range(self.num_subset):
-            z = self.convs[i](x, A[i], self.alpha)
+            z = self.convs[i](x, A[i], self.alpha, temporal_weight)
             y = z + y if y is not None else z
         y = self.bn(y)
         y += self.down(x)
@@ -265,8 +271,8 @@ class TCN_GCN_unit(nn.Module):
         else:
             self.residual = unit_tcn(in_channels, out_channels, kernel_size=1, stride=stride)
 
-    def forward(self, x):
-        y = self.relu(self.tcn1(self.gcn1(x)) + self.residual(x))
+    def forward(self, x, temporal_weight=None):
+        y = self.relu(self.tcn1(self.gcn1(x, temporal_weight)) + self.residual(x))
         return y
 
 
@@ -307,7 +313,7 @@ class Model(nn.Module):
         else:
             self.drop_out = lambda x: x
 
-    def forward_features(self, x, *, return_early=False, refine=None):
+    def forward_features(self, x, *, return_early=False, refine=None, topology=None):
         """Return (N, M, C, T, V) features and optionally the output of l7."""
         if len(x.shape) == 3:
             N, T, VC = x.shape
@@ -317,19 +323,13 @@ class Model(nn.Module):
         x = x.permute(0, 4, 3, 1, 2).contiguous().view(N, M * V * C, T)
         x = self.data_bn(x)
         x = x.view(N, M, V, C, T).permute(0, 1, 3, 4, 2).contiguous().view(N * M, C, T, V)
-        x = self.l1(x)
-        x = self.l2(x)
-        x = self.l3(x)
-        x = self.l4(x)
-        x = self.l5(x)
-        x = self.l6(x)
-        x = self.l7(x)
+        for layer in (self.l1, self.l2, self.l3, self.l4, self.l5, self.l6, self.l7):
+            x = layer(x) if topology is None else layer(x, topology[x.size(2)])
         if refine is not None:
             x = refine(x)
         early = x if return_early else None
-        x = self.l8(x)
-        x = self.l9(x)
-        x = self.l10(x)
+        for layer in (self.l8, self.l9, self.l10):
+            x = layer(x) if topology is None else layer(x, topology[x.size(2)])
 
         final = x.view(N, M, x.size(1), x.size(2), x.size(3))
         return (final, early) if return_early else final
