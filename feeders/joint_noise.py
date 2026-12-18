@@ -12,7 +12,7 @@ CONDITIONS = {'clean': 0., 'gauss_02': .02, 'gauss_05': .05, 'gauss_10': .10,
 SEED = 2026
 
 
-def perturb(x, ids, name):
+def perturb(x, ids, name, *, seed=SEED):
     """Per-source seeds pair levels and models, independent of batching and order."""
     strength = CONDITIONS[name]
     if name == 'clean':
@@ -24,7 +24,7 @@ def perturb(x, ids, name):
     scales = body_scale(p)
     if name.startswith('gauss') or name == 'velocity':
         eps = torch.stack([torch.randn(p.shape[1:], generator=torch.Generator().manual_seed(
-            SEED + 1000003 * int(i))) for i in ids])
+            seed + 1000003 * int(i))) for i in ids])
         if name == 'velocity':
             speed = p.diff(dim=2).norm(dim=-1)
             speed *= (present[:, :, 1:] & present[:, :, :-1])[..., None]
@@ -34,7 +34,7 @@ def perturb(x, ids, name):
         p += strength * scales[..., None] * eps
     else:
         for k, source in enumerate(ids):
-            gen = torch.Generator().manual_seed(SEED + 1000003 * int(source) + 1)
+            gen = torch.Generator().manual_seed(seed + 1000003 * int(source) + 1)
             start = int(torch.randint(57, (), generator=gen))
             # Same 8-frame interval in both actors. Empty actor frames restored below.
             segment = p[k, :, start:start + 8]

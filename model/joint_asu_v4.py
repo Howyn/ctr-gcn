@@ -64,3 +64,17 @@ class Model(FeatureModel):
             trace.append(trace_states(mamba, fields, None))
         # The original skip D*u, output gate z and outer residual are unchanged.
         return joint_scan(mamba, fields, None, direct=raw.current)
+
+
+class MotionOnly(Model):
+    """Independently train the single-lag scan with no feature correction."""
+    def __init__(self):
+        super().__init__()
+        self.consistency.requires_grad_(False)
+
+    def forward(self, x, mode='motion_only', trace=None):
+        if mode != 'motion_only':
+            raise ValueError(mode)
+        # The parent 'scan' route skips correction. The gain argument selects
+        # the V4 lag pattern independently of that route.
+        return FeatureModel.forward(self, x, 'scan', trace, gain='single')

@@ -111,7 +111,7 @@ def preflight(device, batch, model_cls=Model, arms=ARMS):
             for gate in model.write_residuals:
                 if gate.bias.grad is None or not gate.bias.grad.count_nonzero():
                     raise RuntimeError('Inactive Mamba write residual in preflight.')
-        if arm in ('single', 'full') and hasattr(model, 'motion'):
+        if arm in ('single', 'full', 'motion_only') and hasattr(model, 'motion'):
             for param in model.motion.parameters():
                 if param.grad is None or not param.grad.count_nonzero():
                     raise RuntimeError(f'Inactive Mamba motion conditioning in {arm}.')
@@ -210,13 +210,14 @@ def comparisons(pred, labels, variants=VARIANTS):
 
 
 @torch.inference_mode()
-def diagnostics(model, val, device, modes=('standard', 'write', 'full')):
+def diagnostics(model, val, device, modes=('standard', 'write', 'full'), *,
+                conditions=('gauss_05', 'shift_40', 'rotate_arm')):
     """First layer actual recurrent states on a fixed small subset of active actors."""
     rng = np.random.default_rng(SEED)
     idx = rng.choice(len(val), min(128, len(val)), replace=False)
     clips = torch.stack([torch.as_tensor(val[i][0]) for i in idx])
     rows = []
-    for cond in ('gauss_05', 'shift_40', 'rotate_arm'):
+    for cond in conditions:
         corrupted = perturb(clips, val.indices[idx], cond)
         for mode in modes:
             distances = []
@@ -235,7 +236,7 @@ def diagnostics(model, val, device, modes=('standard', 'write', 'full')):
 
 
 @torch.inference_mode()
-def predict(models, ds, device, batch, variants):
+def predict(models, ds, device, batch, variants, *, seed=SEED):
     print('Evaluating paired conditions on held-out training samples (no test data).')
     loader = DataLoader(ds, batch_size=batch, num_workers=2, persistent_workers=True)
     predictions = {}
@@ -248,7 +249,7 @@ def predict(models, ds, device, batch, variants):
                     and np.array_equal(ds.label[ids.numpy()], labels.numpy())):
                 raise RuntimeError('Validation sample order changed.')
             cursor += len(x)
-            noisy = perturb(x, ds.indices[ids.numpy()], cond).to(device)
+            noisy = perturb(x, ds.indices[ids.numpy()], cond, seed=seed).to(device)
             for key, (arm, mode) in variants.items():
                 logits = models[arm](median_filter(noisy) if key == 'median' else noisy, mode)
                 if not torch.isfinite(logits).all():
@@ -256,12 +257,15 @@ def predict(models, ds, device, batch, variants):
                 records[key].append(logits.argmax(1).cpu())
         for key, chunks in records.items():
             predictions[f'{cond}_{key}'] = torch.cat(chunks).numpy()
-        names = (('baseline', 'median', 'feature_trained', 'features', 'full')
+        names = (tuple(variants) if 'motion_only' in variants else
+                 ('baseline', 'median', 'feature_trained', 'features', 'full')
                  if 'feature_trained' in variants else ('baseline', 'median', 'full')
                  if 'baseline' in variants else tuple(variants))
         acc = {key: 100*(predictions[f'{cond}_{key}'] == ds.label).mean() for key in names}
         msg = ', '.join(f'{key} {value:.3f}%' for key, value in acc.items())
-        if 'baseline' in acc:
+        if 'motion_only' in acc:
+            msg += f", single vs feature {acc['single_trained']-acc['feature_trained']:+.3f} pp"
+        elif 'baseline' in acc:
             msg += f", delta {acc['full']-acc['baseline']:+.3f} pp"
         print(f'{cond}: {msg} ({time.monotonic()-start:.1f}s)')
     return predictions
