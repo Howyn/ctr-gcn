@@ -128,13 +128,13 @@ class JointBlock(nn.Module):
 
 class Model(nn.Module):
     """Same initialized network in both arms. Standard bypasses STCE completely."""
-    def __init__(self):
+    def __init__(self, num_class=60):
         super().__init__()
         graph = Graph().A
         self.input_bn = nn.BatchNorm1d(2 * 25 * 3)
         self.blocks = nn.ModuleList(JointBlock(cin, cout, graph) for cin, cout in
                                     ((3, 64), (64, 96), (96, 160)))
-        self.fc = nn.Linear(160, 60)
+        self.fc = nn.Linear(160, num_class)
         self.consistency = Consistency()
 
     def forward(self, x, mode='standard', trace=None):

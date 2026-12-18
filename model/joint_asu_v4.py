@@ -39,8 +39,8 @@ class MotionSelection(nn.Module):
 
 
 class Model(FeatureModel):
-    def __init__(self):
-        super().__init__()
+    def __init__(self, num_class=60):
+        super().__init__(num_class)
         self.motion = nn.ModuleList(MotionSelection(b.mamba.D.numel()) for b in self.blocks)
 
     def forward(self, x, mode='full', trace=None):
@@ -68,8 +68,8 @@ class Model(FeatureModel):
 
 class MotionOnly(Model):
     """Independently train the single-lag scan with no feature correction."""
-    def __init__(self):
-        super().__init__()
+    def __init__(self, num_class=60):
+        super().__init__(num_class)
         self.consistency.requires_grad_(False)
 
     def forward(self, x, mode='motion_only', trace=None):

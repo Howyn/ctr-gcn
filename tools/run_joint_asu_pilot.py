@@ -100,7 +100,7 @@ def preflight(device, batch, model_cls=Model, arms=ARMS):
         x = torch.randn(batch, 3, 64, 25, 2, device=device) * .1
         x[0, :, :, :, 1] = 0
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            loss = F.cross_entropy(model(x, arm), torch.arange(batch, device=device) % 60)
+            loss = F.cross_entropy(model(x, arm), torch.arange(batch, device=device) % model.fc.out_features)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
         for param in [b.mamba.in_proj.weight for b in model.blocks] + (
@@ -118,8 +118,9 @@ def preflight(device, batch, model_cls=Model, arms=ARMS):
     print(f'Native Mamba equivalence and BF16 backward passed, batch {batch}.')
 
 
-def fit(arm, ds, settings, out, device, model_cls=Model):
+def fit(arm, ds, settings, out, device, model_cls=Model, *, resumable=False):
     path = out / f'{arm}.pt'
+    rates = settings['lr'] if resumable else LR
     reset()
     model = model_cls().to(device)
     if arm == 'standard':
@@ -127,25 +128,41 @@ def fit(arm, ds, settings, out, device, model_cls=Model):
     if path.exists():
         checkpoint = torch.load(path, map_location='cpu', weights_only=True)
         if checkpoint['arm'] != arm or checkpoint['settings'] != settings or (
-                checkpoint['epoch'] != len(LR)):
+                checkpoint['epoch'] != len(rates)):
             raise ValueError(f'Incompatible checkpoint: {path}')
         model.load_state_dict(checkpoint['model'])
         print(f'Loaded {path}')
         return model.eval()
     params = [p for p in model.parameters() if p.requires_grad]
     print(f'{arm} trainable parameters: {sum(p.numel() for p in params):,}')
-    opt = torch.optim.AdamW(params, lr=LR[0], weight_decay=.01)
+    opt = torch.optim.AdamW(params, lr=rates[0], weight_decay=.01)
     batch = settings['batch']
     batches = DataLoader(ds, batch_size=batch, shuffle=True, num_workers=2, pin_memory=True,
                          generator=torch.Generator().manual_seed(TRAIN_SEED),
-                         drop_last=True, persistent_workers=True)
+                         drop_last=True, persistent_workers=not resumable)
     history = []
-    for epoch, lr in enumerate(LR, 1):
+    restart = out / f'{arm}_resume.pt'
+    if resumable and restart.exists():
+        state = torch.load(restart, map_location='cpu', weights_only=True)
+        history = state['history']
+        if (state['arm'] != arm or state['settings'] != settings or not history
+                or len(history) > len(rates)
+                or [r['epoch'] for r in history] != list(range(1, len(history)+1))
+                or [r['lr'] for r in history] != list(rates[:len(history)])):
+            raise ValueError(f'Incompatible training progress: {restart}')
+        model.load_state_dict(state['model'])
+        opt.load_state_dict(state['optimizer'])
+        write_csv(out / f'{arm}_epochs.csv', history)
+        print(f'Restored {arm} after epoch {len(history)}.')
+    for epoch, lr in enumerate(rates[len(history):], len(history)+1):
+        if resumable:
+            # Re-create shuffle and worker augmentation streams at each epoch boundary.
+            batches.generator.manual_seed(TRAIN_SEED + 100003 * epoch)
         start = time.monotonic()
         opt.param_groups[0]['lr'] = lr
         loss_sum = hits = 0.
         model.train()
-        print(f'{arm} epoch {epoch}/{len(LR)}, lr {lr:g}, {len(batches)} batches')
+        print(f'{arm} epoch {epoch}/{len(rates)}, lr {lr:g}, {len(batches)} batches')
         for step, (x, y, _) in enumerate(batches, 1):
             x = x.to(device, non_blocking=True)
             y = y.to(device, dtype=torch.long, non_blocking=True)
@@ -169,11 +186,16 @@ def fit(arm, ds, settings, out, device, model_cls=Model):
         history.append(dict(epoch=epoch, lr=lr, train_top1=100*hits/(step*batch),
                             loss=loss_sum/step, seconds=seconds))
         write_csv(out / f'{arm}_epochs.csv', history)
-        eta = np.mean([row['seconds'] for row in history]) * (len(LR)-epoch) / 60
+        if resumable:
+            tmp = restart.with_suffix('.tmp')
+            torch.save(dict(arm=arm, model=model.state_dict(), optimizer=opt.state_dict(),
+                            history=history, settings=settings), tmp)
+            tmp.replace(restart)
+        eta = np.mean([row['seconds'] for row in history]) * (len(rates)-epoch) / 60
         print(f'{arm} epoch {epoch} finished in {seconds:.1f}s. '
               f'Estimated remaining for this arm: {eta:.1f} min (excludes evaluation).')
     tmp = path.with_suffix('.tmp')
-    torch.save(dict(model=model.state_dict(), settings=settings, arm=arm, epoch=epoch), tmp)
+    torch.save(dict(model=model.state_dict(), settings=settings, arm=arm, epoch=len(rates)), tmp)
     tmp.replace(path)
     print(f'Saved {path}')
     return model.eval()
@@ -236,8 +258,9 @@ def diagnostics(model, val, device, modes=('standard', 'write', 'full'), *,
 
 
 @torch.inference_mode()
-def predict(models, ds, device, batch, variants, *, seed=SEED):
-    print('Evaluating paired conditions on held-out training samples (no test data).')
+def predict(models, ds, device, batch, variants, *, seed=SEED, test_classes=None):
+    print('Evaluating paired conditions on held-out training samples (no test data).'
+          if test_classes is None else f'Evaluating {len(ds)} official test clips, seed {seed}.')
     loader = DataLoader(ds, batch_size=batch, num_workers=2, persistent_workers=True)
     predictions = {}
     for cond in CONDITIONS:
@@ -249,9 +272,13 @@ def predict(models, ds, device, batch, variants, *, seed=SEED):
                     and np.array_equal(ds.label[ids.numpy()], labels.numpy())):
                 raise RuntimeError('Validation sample order changed.')
             cursor += len(x)
+            if test_classes and cursor % (batch * 250) == 0:
+                print(f'  {cond}: {cursor}/{len(ds)}')
             noisy = perturb(x, ds.indices[ids.numpy()], cond, seed=seed).to(device)
             for key, (arm, mode) in variants.items():
                 logits = models[arm](median_filter(noisy) if key == 'median' else noisy, mode)
+                if test_classes and logits.shape != (len(x), test_classes):
+                    raise ValueError(f'Unexpected output shape for {key}: {logits.shape}')
                 if not torch.isfinite(logits).all():
                     raise FloatingPointError(f'Nonfinite logits for {key}/{cond}.')
                 records[key].append(logits.argmax(1).cpu())

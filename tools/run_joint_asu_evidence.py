@@ -61,7 +61,7 @@ def load_v4(path, cfg, receipt, control_hashes, device):
     return models, hashes
 
 
-def correct(pred, labels, keys):
+def correct(pred, labels, keys, *, classes=60):
     """One indicator per clip. Never resample noise levels or seeds as new clips."""
     result = {}
     for k in keys:
@@ -69,7 +69,7 @@ def correct(pred, labels, keys):
         for c in pilot.CONDITIONS:
             a = pred[f'{c}_{k}']
             if (a.shape != labels.shape or a.dtype.kind not in 'iu'
-                    or not ((a >= 0) & (a < 60)).all()):
+                    or not ((a >= 0) & (a < classes)).all()):
                 raise ValueError(f'Invalid predictions for {c}/{k}.')
             hits[c] = (a == labels)
         result[NAMES[k]] = np.stack([np.mean([hits[c] for c in group], axis=0)
@@ -96,9 +96,12 @@ def report(hits, source):
     contrasts = {'motion_after_feature': gain,
                  'gain_adjusted_for_clean': gain - gain[list(GROUPS).index('clean')],
                  'combined_vs_xyz': combined - hits['xyz'],
-                 'single_vs_multi': combined - hits['multiscale'],
                  'combined_vs_base': combined - hits['baseline'],
                  'feature_vs_base': feature - hits['baseline']}
+    if 'multiscale' in hits:
+        contrasts['single_vs_multi'] = combined - hits['multiscale']
+    elif 'median' in hits:
+        contrasts['combined_vs_median'] = combined - hits['median']
     if 'motion_only' in hits:
         alone = hits['motion_only'] - hits['baseline']
         contrasts.update(motion_vs_base=alone, feature_after_motion=combined-hits['motion_only'],
