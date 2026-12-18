@@ -83,9 +83,9 @@ def reset():
     torch.manual_seed(TRAIN_SEED)
 
 
-def preflight(device, batch):
+def preflight(device, batch, model_cls=Model):
     reset()
-    model = Model().to(device)
+    model = model_cls().to(device)
     # Check the exact recurrence and D/z path against upstream at full observation.
     for layer in model.blocks:
         m = layer.mamba
@@ -110,10 +110,10 @@ def preflight(device, batch):
     print(f'Native Mamba equivalence and BF16 backward passed, batch {batch}.')
 
 
-def fit(arm, ds, settings, out, device):
+def fit(arm, ds, settings, out, device, model_cls=Model):
     path = out / f'{arm}.pt'
     reset()
-    model = Model().to(device)
+    model = model_cls().to(device)
     if arm == 'standard':
         model.consistency.requires_grad_(False)
     if path.exists():
@@ -171,31 +171,38 @@ def fit(arm, ds, settings, out, device):
     return model.eval()
 
 
-def comparisons(pred, labels):
+def comparisons(pred, labels, variants=VARIANTS):
     """Recompute all metrics from paired predictions rather than rounded rates."""
     summary, paired = [], []
     for cond in CONDITIONS:
-        correct = {key: pred[f'{cond}_{key}'] == labels for key in VARIANTS}
+        correct = {key: pred[f'{cond}_{key}'] == labels for key in variants}
         top1 = {key: 100 * float(hits.mean()) for key, hits in correct.items()}
         summary.append(dict(condition=cond, **top1))
         row = dict(condition=cond, samples=len(labels))
-        for key in ('baseline', 'median', 'input', 'off', 'fixed', 'write'):
+        for key in variants:
+            if key in ('full', 'fixed_on_baseline', 'motion', 'bone'):
+                continue
             row[f'full_vs_{key}_pp'] = top1['full'] - top1[key]
-        row['fixed_on_baseline_vs_baseline_pp'] = top1['fixed_on_baseline'] - top1['baseline']
+        if 'fixed_on_baseline' in variants:
+            row['fixed_on_baseline_vs_baseline_pp'] = top1['fixed_on_baseline'] - top1['baseline']
+        if 'features' in variants:
+            row['scan_vs_off_pp'] = top1['scan'] - top1['off']
+            row['features_vs_off_pp'] = top1['features'] - top1['off']
+            row['interaction_pp'] = top1['full'] - top1['features'] - top1['scan'] + top1['off']
         row['fixed_errors'] = int((~correct['baseline'] & correct['full']).sum())
         row['new_errors'] = int((correct['baseline'] & ~correct['full']).sum())
         paired.append(row)
     for group in ('gauss', 'shift'):
         for rows in (summary, paired):
             selected = [row for row in rows if row['condition'].startswith(group + '_')]
-            keys = VARIANTS if rows is summary else [k for k in selected[0] if k.endswith('_pp')]
+            keys = variants if rows is summary else [k for k in selected[0] if k.endswith('_pp')]
             rows.append(dict(condition=group + '_mean',
                              **{k: float(np.mean([row[k] for row in selected])) for k in keys}))
     return summary, paired
 
 
 @torch.inference_mode()
-def diagnostics(model, val, device):
+def diagnostics(model, val, device, modes=('standard', 'write', 'full')):
     """First layer actual recurrent states on a fixed small subset of active actors."""
     rng = np.random.default_rng(SEED)
     idx = rng.choice(len(val), min(128, len(val)), replace=False)
@@ -203,7 +210,7 @@ def diagnostics(model, val, device):
     rows = []
     for cond in ('gauss_05', 'shift_40', 'rotate_arm'):
         corrupted = perturb(clips, val.indices[idx], cond)
-        for mode in ('standard', 'write', 'full'):
+        for mode in modes:
             distances = []
             for x, noisy in zip(clips.split(4), corrupted.split(4)):
                 active = x.abs().sum((1, 2, 3)).flatten() > 0
@@ -220,13 +227,13 @@ def diagnostics(model, val, device):
 
 
 @torch.inference_mode()
-def evaluate(models, ds, out, device, batch):
+def evaluate(models, ds, out, device, batch, variants=VARIANTS, modes=('standard', 'write', 'full')):
     print('Evaluating paired conditions on held-out training samples (no test data).')
     loader = DataLoader(ds, batch_size=batch, num_workers=2, persistent_workers=True)
     predictions = {}
     for cond in CONDITIONS:
         start = time.monotonic()
-        records = {k: [] for k in VARIANTS}
+        records = {k: [] for k in variants}
         cursor = 0
         for x, labels, ids in loader:
             if not (np.array_equal(ids.numpy(), np.arange(cursor, cursor + len(x)))
@@ -234,7 +241,7 @@ def evaluate(models, ds, out, device, batch):
                 raise RuntimeError('Validation sample order changed.')
             cursor += len(x)
             noisy = perturb(x, ds.indices[ids.numpy()], cond).to(device)
-            for key, (arm, mode) in VARIANTS.items():
+            for key, (arm, mode) in variants.items():
                 logits = models[arm](median_filter(noisy) if key == 'median' else noisy, mode)
                 if not torch.isfinite(logits).all():
                     raise FloatingPointError(f'Nonfinite logits for {key}/{cond}.')
@@ -246,25 +253,25 @@ def evaluate(models, ds, out, device, batch):
         print(f'{cond}: baseline {acc[0]:.3f}%, median {acc[1]:.3f}%, full {acc[2]:.3f}%, '
               f'delta {acc[2]-acc[0]:+.3f} pp ({time.monotonic()-start:.1f}s)')
     np.savez_compressed(out/'predictions.npz', source=ds.indices, labels=ds.label, **predictions)
-    summary, paired = comparisons(predictions, ds.label)
+    summary, paired = comparisons(predictions, ds.label, variants)
     write_csv(out/'summary.csv', summary)
     write_csv(out/'comparison.csv', paired)
     print('Measuring first-layer hidden-state drift on a fixed validation subset.')
-    rows, ids = diagnostics(models['full'], ds, device)
+    rows, ids = diagnostics(models['full'], ds, device, modes)
     write_csv(out/'state_drift.csv', rows)
     np.save(out/'drift_source_ids.npy', ids)
 
 
-def verify(out, ds, settings):
+def verify(out, ds, settings, variants=VARIANTS, arms=ARMS, modes=('standard', 'write', 'full')):
     with np.load(out/'predictions.npz') as saved:
         if not np.array_equal(saved['source'], ds.indices) or not np.array_equal(saved['labels'], ds.label):
             raise ValueError('Incorrect validation split.')
         for cond in CONDITIONS:
-            for key in VARIANTS:
+            for key in variants:
                 array = saved[f'{cond}_{key}']
                 if array.shape != ds.label.shape or not ((array >= 0) & (array < 60)).all():
                     raise ValueError('Invalid prediction array.')
-        summary, paired = comparisons(saved, ds.label)
+        summary, paired = comparisons(saved, ds.label, variants)
     def read(name):
         with (out/name).open(newline='', encoding='utf8') as f:
             return list(csv.DictReader(f))
@@ -274,17 +281,18 @@ def verify(out, ds, settings):
                                            for a, b in zip(actual, rows)):
             raise ValueError(f'Failed to reproduce {name}')
     drift = read('state_drift.csv')
-    if len(drift) != 9 or any(not math.isfinite(float(row['relative_state_drift'])) for row in drift):
+    if len(drift) != 3*len(modes) or any(not math.isfinite(float(row['relative_state_drift'])) for row in drift):
         raise ValueError('Invalid state diagnostics.')
-    for arm in ARMS:
+    for arm in arms:
         ckpt = torch.load(out/f'{arm}.pt', map_location='cpu', weights_only=True)
         if (ckpt['epoch'] != len(LR) or ckpt['settings'] != settings or ckpt['arm'] != arm
                 or len(read(f'{arm}_epochs.csv')) != len(LR)
                 or not all(torch.isfinite(w).all() for w in ckpt['model'].values())):
             raise ValueError(f'Invalid {arm} weights or log.')
     files = ['summary.csv', 'comparison.csv', 'state_drift.csv', 'drift_source_ids.npy',
-             'predictions.npz', 'settings.json', 'standard.pt', 'full.pt',
-             'standard_epochs.csv', 'full_epochs.csv']
+             'predictions.npz', 'settings.json']
+    for arm in arms:
+        files.extend([f'{arm}.pt', f'{arm}_epochs.csv'])
     return {name: digest(out/name) for name in files}
 
 
