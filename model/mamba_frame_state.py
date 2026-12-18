@@ -52,6 +52,12 @@ def prepare_scan(mamba, tokens):
     source, gate = projected_input.unflatten(1, (batch, length)).transpose(0, 1).chunk(2, dim=1)
     current = causal_conv1d_fn(x=source, weight=mamba.conv1d.weight[:, 0, :],
                                bias=mamba.conv1d.bias, activation=mamba.activation)
+    return project_scan(mamba, current, gate)
+
+
+def project_scan(mamba, current, gate):
+    """Generate the Mamba-1 selection parameters for a specified recurrent input."""
+    batch, _, length = current.shape
     projected = mamba.x_proj(current.transpose(1, 2).flatten(0, 1))
     step, write, read = projected.split((mamba.dt_rank, mamba.d_state, mamba.d_state), dim=-1)
     step_logits = (mamba.dt_proj.weight @ step.t()).unflatten(1, (batch, length)).transpose(0, 1)

@@ -104,13 +104,17 @@ def preflight(device, batch, model_cls=Model, arms=ARMS):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
         for param in [b.mamba.in_proj.weight for b in model.blocks] + (
-                [model.consistency.adjust[-1].weight] if arm in ('features', 'full') else []):
+                [model.consistency.adjust[-1].weight] if arm in ('features', 'full', 'single') else []):
             if param.grad is None or not param.grad.count_nonzero():
                 raise RuntimeError(f'No gradient for {arm} in preflight.')
         if arm == 'full' and hasattr(model, 'write_residuals'):
             for gate in model.write_residuals:
                 if gate.bias.grad is None or not gate.bias.grad.count_nonzero():
                     raise RuntimeError('Inactive Mamba write residual in preflight.')
+        if arm in ('single', 'full') and hasattr(model, 'motion'):
+            for param in model.motion.parameters():
+                if param.grad is None or not param.grad.count_nonzero():
+                    raise RuntimeError(f'Inactive Mamba motion conditioning in {arm}.')
     print(f'Native Mamba equivalence and BF16 backward passed, batch {batch}.')
 
 

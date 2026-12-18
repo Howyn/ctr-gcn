@@ -63,7 +63,7 @@ def replay_check(source, pred, ds, keys):
                 diff = old[f'{cond}_{prev}'] != pred[f'{cond}_{current}']
                 changed[f'{cond}_{prev}'] = int(diff.sum())
                 if diff.mean() > .01:
-                    raise RuntimeError(f'V2 replay discrepancy >1% for {cond}/{prev}')
+                    raise RuntimeError(f'Previous run replay discrepancy >1% for {cond}/{prev}')
     return changed
 
 
@@ -102,7 +102,8 @@ def sweep_rows(pred, ds):
     return rows
 
 
-def paired_rows(pred, labels, repeats=2000):
+def paired_rows(pred, labels, repeats=2000, *,
+                keys=('baseline', 'median', 'xyz', 'feature_trained', 'features')):
     """Resample clips, keeping levels together. No inference over training seeds."""
     def hits(cond, key):
         return (pred[f'{cond}_{key}'] == labels).astype(float)
@@ -110,7 +111,6 @@ def paired_rows(pred, labels, repeats=2000):
     groups = {k: [k] for k in pilot.CONDITIONS}
     for group in ('gauss', 'shift'):
         groups[group+'_mean'] = [k for k in pilot.CONDITIONS if k.startswith(group+'_')]
-    keys = ('baseline', 'median', 'xyz', 'feature_trained', 'features')
     scores = []
     for conds in groups.values():
         for key in keys:
