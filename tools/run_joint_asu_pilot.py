@@ -83,7 +83,7 @@ def reset():
     torch.manual_seed(TRAIN_SEED)
 
 
-def preflight(device, batch, model_cls=Model):
+def preflight(device, batch, model_cls=Model, arms=ARMS):
     reset()
     model = model_cls().to(device)
     # Check the exact recurrence and D/z path against upstream at full observation.
@@ -95,7 +95,7 @@ def preflight(device, batch, model_cls=Model):
             expected = m(u)
             for r in (None, torch.ones(8, 1, 64, device=device)):
                 torch.testing.assert_close(joint_scan(m, args, r), expected, atol=3e-4, rtol=2e-4)
-    for arm in ARMS:
+    for arm in arms:
         model.zero_grad(set_to_none=True)
         x = torch.randn(batch, 3, 64, 25, 2, device=device) * .1
         x[0, :, :, :, 1] = 0
@@ -104,9 +104,13 @@ def preflight(device, batch, model_cls=Model):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
         for param in [b.mamba.in_proj.weight for b in model.blocks] + (
-                [model.consistency.adjust[-1].weight] if arm == 'full' else []):
+                [model.consistency.adjust[-1].weight] if arm in ('features', 'full') else []):
             if param.grad is None or not param.grad.count_nonzero():
                 raise RuntimeError(f'No gradient for {arm} in preflight.')
+        if arm == 'full' and hasattr(model, 'write_residuals'):
+            for gate in model.write_residuals:
+                if gate.bias.grad is None or not gate.bias.grad.count_nonzero():
+                    raise RuntimeError('Inactive Mamba write residual in preflight.')
     print(f'Native Mamba equivalence and BF16 backward passed, batch {batch}.')
 
 
@@ -227,7 +231,7 @@ def diagnostics(model, val, device, modes=('standard', 'write', 'full')):
 
 
 @torch.inference_mode()
-def evaluate(models, ds, out, device, batch, variants=VARIANTS, modes=('standard', 'write', 'full')):
+def predict(models, ds, device, batch, variants):
     print('Evaluating paired conditions on held-out training samples (no test data).')
     loader = DataLoader(ds, batch_size=batch, num_workers=2, persistent_workers=True)
     predictions = {}
@@ -248,10 +252,20 @@ def evaluate(models, ds, out, device, batch, variants=VARIANTS, modes=('standard
                 records[key].append(logits.argmax(1).cpu())
         for key, chunks in records.items():
             predictions[f'{cond}_{key}'] = torch.cat(chunks).numpy()
-        acc = [100*(predictions[f'{cond}_{key}'] == ds.label).mean()
-               for key in ('baseline', 'median', 'full')]
-        print(f'{cond}: baseline {acc[0]:.3f}%, median {acc[1]:.3f}%, full {acc[2]:.3f}%, '
-              f'delta {acc[2]-acc[0]:+.3f} pp ({time.monotonic()-start:.1f}s)')
+        names = (('baseline', 'median', 'feature_trained', 'features', 'full')
+                 if 'feature_trained' in variants else ('baseline', 'median', 'full')
+                 if 'baseline' in variants else tuple(variants))
+        acc = {key: 100*(predictions[f'{cond}_{key}'] == ds.label).mean() for key in names}
+        msg = ', '.join(f'{key} {value:.3f}%' for key, value in acc.items())
+        if 'baseline' in acc:
+            msg += f", delta {acc['full']-acc['baseline']:+.3f} pp"
+        print(f'{cond}: {msg} ({time.monotonic()-start:.1f}s)')
+    return predictions
+
+
+@torch.inference_mode()
+def evaluate(models, ds, out, device, batch, variants=VARIANTS, modes=('standard', 'write', 'full')):
+    predictions = predict(models, ds, device, batch, variants)
     np.savez_compressed(out/'predictions.npz', source=ds.indices, labels=ds.label, **predictions)
     summary, paired = comparisons(predictions, ds.label, variants)
     write_csv(out/'summary.csv', summary)

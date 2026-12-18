@@ -7,7 +7,7 @@ from model.joint_asu import Model as Pilot, joint_scan, trace_states
 from model.mamba_frame_state import prepare_scan
 
 
-def correct(x, confidence, active, width=5):
+def correct(x, confidence, active, width=5, *, gain=1.):
     """Keep the local level, attenuate only its residual. All tensors N,C,T."""
     # Keep the reference well conditioned even for dense jitter. The target
     # confidence controls the blend separately from neighbour support.
@@ -16,12 +16,11 @@ def correct(x, confidence, active, width=5):
 
     support = (.2 + .8 * confidence) * active
     ref = pool(x.float() * support) / pool(support).clamp_min(1e-6)
-    strength = (1 - confidence) * active
+    strength = (1 - confidence) * active * gain
     return (x.float() + strength * (ref - x.float())).to(x.dtype)
 
 
-def corrected_scan(mamba, raw, confidence, active, mode, trace=None):
-    """Use distinct support for scan content and input-dependent parameters."""
+def scan_confidence(mamba, confidence, active):
     # The causal conv mixes the previous d_conv tokens into this write.
     # Map observation reliability to the same receptive field.
     width = mamba.conv1d.kernel_size[0]
@@ -29,15 +28,20 @@ def corrected_scan(mamba, raw, confidence, active, mode, trace=None):
         return F.avg_pool1d(F.pad(x, (width-1, 0)), width, 1) * width
 
     past = causal_sum(confidence * active) / causal_sum(active).clamp_min(1.)
-    r = .5 * (past + confidence)
+    return .5 * (past + confidence)
+
+
+def corrected_scan(mamba, raw, confidence, active, mode, trace=None, *, gain=1.):
+    """Use distinct support for scan content and input-dependent parameters."""
+    r = scan_confidence(mamba, confidence, active)
     fields = raw
     if mode != 'controls':
-        fields = fields._replace(current=correct(raw.current, r, active, 3))
+        fields = fields._replace(current=correct(raw.current, r, active, 3, gain=gain))
     if mode != 'value':
         # Longer consensus for the retention logits, input and readout maps.
-        fields = fields._replace(step_logits=correct(raw.step_logits, r, active),
-                                 write=correct(raw.write, r, active),
-                                 read=correct(raw.read, r, active))
+        fields = fields._replace(step_logits=correct(raw.step_logits, r, active, gain=gain),
+                                 write=correct(raw.write, r, active, gain=gain),
+                                 read=correct(raw.read, r, active, gain=gain))
     if trace is not None:
         trace.append(trace_states(mamba, fields, None))
     # Isolate recurrence changes from the direct Mamba path.
@@ -46,7 +50,10 @@ def corrected_scan(mamba, raw, confidence, active, mode, trace=None):
 
 class Model(Pilot):
     """Same modules/initialization as v1; no additional parameters or noise labels."""
-    def forward(self, x, mode='full', trace=None):
+    def scan_block(self, index, raw, r, active, mode, trace, gain):
+        return corrected_scan(self.blocks[index].mamba, raw, r, active, mode, trace, gain=gain)
+
+    def forward(self, x, mode='full', trace=None, *, gain=1.):
         if mode == 'standard':
             return super().forward(x, mode, trace)
         if mode not in ('features', 'scan', 'value', 'controls', 'fixed', 'full', 'xyz'):
@@ -84,7 +91,7 @@ class Model(Pilot):
                     capture.append(trace_states(block.mamba, raw, None))
                 result = joint_scan(block.mamba, raw, None)
             else:
-                result = corrected_scan(block.mamba, raw, r, active, mode, capture)
+                result = self.scan_block(i, raw, r, active, mode, capture, gain)
             y = (tokens + result).reshape(n*m, v, length, c).permute(0, 3, 2, 1).contiguous()
             y = F.silu(block.bn(y))
         return self.fc(y.mean((2, 3)).reshape(n, m, -1).mean(1))
