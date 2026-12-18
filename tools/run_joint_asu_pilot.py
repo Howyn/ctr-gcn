@@ -1,0 +1,359 @@
+"""Matched NTU60 X-Sub training-only split: standard vs adaptive Mamba."""
+
+import argparse
+import copy
+import csv
+import gc
+import json
+import math
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
+import time
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+from torch.utils.data import DataLoader
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from feeders.feeder_ntu import Feeder, development_split
+from feeders.joint_noise import CONDITIONS, SEED, median_filter, perturb
+from model.joint_asu import Model, joint_scan
+from model.mamba_frame_state import prepare_scan
+from tools.autodl_shutdown import check_shutdown_command, digest, request_shutdown
+
+
+OUT = ROOT / 'work_dir/ntu60/xsub/joint_asu_pilot8'
+SHUTDOWN = Path('/usr/bin/shutdown')
+ARMS = ('standard', 'full')
+LR = (.0005, .001, .001, .0009, .0007, .00045, .0002, .00008)
+TRAIN_SEED = 1
+VARIANTS = {
+    'baseline': ('standard', 'standard'),
+    'median': ('standard', 'standard'),
+    'input': ('standard', 'input'),
+    'fixed_on_baseline': ('standard', 'fixed'),
+    'off': ('full', 'standard'),
+    'bone': ('full', 'bone'),
+    'motion': ('full', 'motion'),
+    'fixed': ('full', 'fixed'),
+    'write': ('full', 'write'),
+    'full': ('full', 'full'),
+}
+
+
+def write_json(path, info):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(info, indent=2, allow_nan=False), encoding='utf8')
+    tmp.replace(path)
+
+
+def write_csv(path, rows):
+    with path.open('w', newline='', encoding='utf8') as f:
+        writer = csv.DictWriter(f, list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def split_data(path):
+    # Only load x_train once. Reuse the repository's fixed per-class holdout.
+    train = Feeder(path, split='train', window_size=64, p_interval=[.5, 1.], random_rot=True)
+    if train.data.shape != (40091, 3, 300, 25, 2) or len(train.label) != 40091 or (
+            not np.array_equal(np.unique(train.label), np.arange(60))):
+        raise ValueError('Expected the NTU60 CS training partition.')
+    val = copy.copy(train)
+    labels = train.label
+    train.indices, val.indices = development_split(labels)
+    for ds in (train, val):
+        ds.label = labels[ds.indices]
+        ds.sample_name = [f'train_{i}' for i in ds.indices]
+    train.split, val.split = 'development', 'validation'
+    val.p_interval, val.random_rot = [.95], False
+    return train, val
+
+
+def reset():
+    random.seed(TRAIN_SEED)
+    np.random.seed(TRAIN_SEED)
+    torch.manual_seed(TRAIN_SEED)
+
+
+def preflight(device, batch):
+    reset()
+    model = Model().to(device)
+    # Check the exact recurrence and D/z path against upstream at full observation.
+    for layer in model.blocks:
+        m = layer.mamba
+        u = torch.randn(8, 64, m.d_model, device=device)
+        with torch.no_grad():
+            args = prepare_scan(m, u)
+            expected = m(u)
+            for r in (None, torch.ones(8, 1, 64, device=device)):
+                torch.testing.assert_close(joint_scan(m, args, r), expected, atol=3e-4, rtol=2e-4)
+    for arm in ARMS:
+        model.zero_grad(set_to_none=True)
+        x = torch.randn(batch, 3, 64, 25, 2, device=device) * .1
+        x[0, :, :, :, 1] = 0
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            loss = F.cross_entropy(model(x, arm), torch.arange(batch, device=device) % 60)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
+        for param in [b.mamba.in_proj.weight for b in model.blocks] + (
+                [model.consistency.adjust[-1].weight] if arm == 'full' else []):
+            if param.grad is None or not param.grad.count_nonzero():
+                raise RuntimeError(f'No gradient for {arm} in preflight.')
+    print(f'Native Mamba equivalence and BF16 backward passed, batch {batch}.')
+
+
+def fit(arm, ds, settings, out, device):
+    path = out / f'{arm}.pt'
+    reset()
+    model = Model().to(device)
+    if arm == 'standard':
+        model.consistency.requires_grad_(False)
+    if path.exists():
+        checkpoint = torch.load(path, map_location='cpu', weights_only=True)
+        if checkpoint['arm'] != arm or checkpoint['settings'] != settings or (
+                checkpoint['epoch'] != len(LR)):
+            raise ValueError(f'Incompatible checkpoint: {path}')
+        model.load_state_dict(checkpoint['model'])
+        print(f'Loaded {path}')
+        return model.eval()
+    params = [p for p in model.parameters() if p.requires_grad]
+    print(f'{arm} trainable parameters: {sum(p.numel() for p in params):,}')
+    opt = torch.optim.AdamW(params, lr=LR[0], weight_decay=.01)
+    batch = settings['batch']
+    batches = DataLoader(ds, batch_size=batch, shuffle=True, num_workers=2, pin_memory=True,
+                         generator=torch.Generator().manual_seed(TRAIN_SEED),
+                         drop_last=True, persistent_workers=True)
+    history = []
+    for epoch, lr in enumerate(LR, 1):
+        start = time.monotonic()
+        opt.param_groups[0]['lr'] = lr
+        loss_sum = hits = 0.
+        model.train()
+        print(f'{arm} epoch {epoch}/{len(LR)}, lr {lr:g}, {len(batches)} batches')
+        for step, (x, y, _) in enumerate(batches, 1):
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, dtype=torch.long, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast('cuda', dtype=torch.bfloat16):
+                logits = model(x, arm)
+                loss = F.cross_entropy(logits, y)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f'{arm} nonfinite loss')
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 5., error_if_nonfinite=True)
+            opt.step()
+            hits += (logits.detach().argmax(1) == y).sum().item()
+            loss_sum += loss.item()
+            if step == 1 or step % 200 == 0 or step == len(batches):
+                elapsed = time.monotonic() - start
+                print(f'  {step}/{len(batches)} loss {loss_sum/step:.4f}, '
+                      f'train {100*hits/(step*batch):.2f}%, projected epoch '
+                      f'{elapsed*len(batches)/step:.1f}s')
+        seconds = time.monotonic() - start
+        history.append(dict(epoch=epoch, lr=lr, train_top1=100*hits/(step*batch),
+                            loss=loss_sum/step, seconds=seconds))
+        write_csv(out / f'{arm}_epochs.csv', history)
+        eta = np.mean([row['seconds'] for row in history]) * (len(LR)-epoch) / 60
+        print(f'{arm} epoch {epoch} finished in {seconds:.1f}s. '
+              f'Estimated remaining for this arm: {eta:.1f} min (excludes evaluation).')
+    tmp = path.with_suffix('.tmp')
+    torch.save(dict(model=model.state_dict(), settings=settings, arm=arm, epoch=epoch), tmp)
+    tmp.replace(path)
+    print(f'Saved {path}')
+    return model.eval()
+
+
+def comparisons(pred, labels):
+    """Recompute all metrics from paired predictions rather than rounded rates."""
+    summary, paired = [], []
+    for cond in CONDITIONS:
+        correct = {key: pred[f'{cond}_{key}'] == labels for key in VARIANTS}
+        top1 = {key: 100 * float(hits.mean()) for key, hits in correct.items()}
+        summary.append(dict(condition=cond, **top1))
+        row = dict(condition=cond, samples=len(labels))
+        for key in ('baseline', 'median', 'input', 'off', 'fixed', 'write'):
+            row[f'full_vs_{key}_pp'] = top1['full'] - top1[key]
+        row['fixed_on_baseline_vs_baseline_pp'] = top1['fixed_on_baseline'] - top1['baseline']
+        row['fixed_errors'] = int((~correct['baseline'] & correct['full']).sum())
+        row['new_errors'] = int((correct['baseline'] & ~correct['full']).sum())
+        paired.append(row)
+    for group in ('gauss', 'shift'):
+        for rows in (summary, paired):
+            selected = [row for row in rows if row['condition'].startswith(group + '_')]
+            keys = VARIANTS if rows is summary else [k for k in selected[0] if k.endswith('_pp')]
+            rows.append(dict(condition=group + '_mean',
+                             **{k: float(np.mean([row[k] for row in selected])) for k in keys}))
+    return summary, paired
+
+
+@torch.inference_mode()
+def diagnostics(model, val, device):
+    """First layer actual recurrent states on a fixed small subset of active actors."""
+    rng = np.random.default_rng(SEED)
+    idx = rng.choice(len(val), min(128, len(val)), replace=False)
+    clips = torch.stack([torch.as_tensor(val[i][0]) for i in idx])
+    rows = []
+    for cond in ('gauss_05', 'shift_40', 'rotate_arm'):
+        corrupted = perturb(clips, val.indices[idx], cond)
+        for mode in ('standard', 'write', 'full'):
+            distances = []
+            for x, noisy in zip(clips.split(4), corrupted.split(4)):
+                active = x.abs().sum((1, 2, 3)).flatten() > 0
+                states = []
+                for data in (x, noisy):
+                    model(data.to(device), mode, states)
+                clean, damaged = states
+                diff = (damaged-clean).reshape(len(active), -1).norm(dim=1)
+                norm = clean.reshape(len(active), -1).norm(dim=1).clamp_min(1e-8)
+                distances.extend((diff/norm).cpu()[active].tolist())
+            rows.append(dict(condition=cond, full_checkpoint_mode=mode, active_people=len(distances),
+                             relative_state_drift=float(np.mean(distances))))
+    return rows, val.indices[idx]
+
+
+@torch.inference_mode()
+def evaluate(models, ds, out, device, batch):
+    print('Evaluating paired conditions on held-out training samples (no test data).')
+    loader = DataLoader(ds, batch_size=batch, num_workers=2, persistent_workers=True)
+    predictions = {}
+    for cond in CONDITIONS:
+        start = time.monotonic()
+        records = {k: [] for k in VARIANTS}
+        cursor = 0
+        for x, labels, ids in loader:
+            if not (np.array_equal(ids.numpy(), np.arange(cursor, cursor + len(x)))
+                    and np.array_equal(ds.label[ids.numpy()], labels.numpy())):
+                raise RuntimeError('Validation sample order changed.')
+            cursor += len(x)
+            noisy = perturb(x, ds.indices[ids.numpy()], cond).to(device)
+            for key, (arm, mode) in VARIANTS.items():
+                logits = models[arm](median_filter(noisy) if key == 'median' else noisy, mode)
+                if not torch.isfinite(logits).all():
+                    raise FloatingPointError(f'Nonfinite logits for {key}/{cond}.')
+                records[key].append(logits.argmax(1).cpu())
+        for key, chunks in records.items():
+            predictions[f'{cond}_{key}'] = torch.cat(chunks).numpy()
+        acc = [100*(predictions[f'{cond}_{key}'] == ds.label).mean()
+               for key in ('baseline', 'median', 'full')]
+        print(f'{cond}: baseline {acc[0]:.3f}%, median {acc[1]:.3f}%, full {acc[2]:.3f}%, '
+              f'delta {acc[2]-acc[0]:+.3f} pp ({time.monotonic()-start:.1f}s)')
+    np.savez_compressed(out/'predictions.npz', source=ds.indices, labels=ds.label, **predictions)
+    summary, paired = comparisons(predictions, ds.label)
+    write_csv(out/'summary.csv', summary)
+    write_csv(out/'comparison.csv', paired)
+    print('Measuring first-layer hidden-state drift on a fixed validation subset.')
+    rows, ids = diagnostics(models['full'], ds, device)
+    write_csv(out/'state_drift.csv', rows)
+    np.save(out/'drift_source_ids.npy', ids)
+
+
+def verify(out, ds, settings):
+    with np.load(out/'predictions.npz') as saved:
+        if not np.array_equal(saved['source'], ds.indices) or not np.array_equal(saved['labels'], ds.label):
+            raise ValueError('Incorrect validation split.')
+        for cond in CONDITIONS:
+            for key in VARIANTS:
+                array = saved[f'{cond}_{key}']
+                if array.shape != ds.label.shape or not ((array >= 0) & (array < 60)).all():
+                    raise ValueError('Invalid prediction array.')
+        summary, paired = comparisons(saved, ds.label)
+    def read(name):
+        with (out/name).open(newline='', encoding='utf8') as f:
+            return list(csv.DictReader(f))
+    for name, rows in [('summary.csv', summary), ('comparison.csv', paired)]:
+        actual = read(name)
+        if len(actual) != len(rows) or any(any(a[k] != str(v) for k, v in b.items())
+                                           for a, b in zip(actual, rows)):
+            raise ValueError(f'Failed to reproduce {name}')
+    drift = read('state_drift.csv')
+    if len(drift) != 9 or any(not math.isfinite(float(row['relative_state_drift'])) for row in drift):
+        raise ValueError('Invalid state diagnostics.')
+    for arm in ARMS:
+        ckpt = torch.load(out/f'{arm}.pt', map_location='cpu', weights_only=True)
+        if (ckpt['epoch'] != len(LR) or ckpt['settings'] != settings or ckpt['arm'] != arm
+                or len(read(f'{arm}_epochs.csv')) != len(LR)
+                or not all(torch.isfinite(w).all() for w in ckpt['model'].values())):
+            raise ValueError(f'Invalid {arm} weights or log.')
+    files = ['summary.csv', 'comparison.csv', 'state_drift.csv', 'drift_source_ids.npy',
+             'predictions.npz', 'settings.json', 'standard.pt', 'full.pt',
+             'standard_epochs.csv', 'full_epochs.csv']
+    return {name: digest(out/name) for name in files}
+
+
+def run(args):
+    device = torch.device('cuda', args.device)
+    torch.cuda.set_device(device)
+    if not torch.cuda.is_bf16_supported():
+        raise RuntimeError('This pilot requires a BF16-capable GPU.')
+    torch.set_num_threads(1)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = True
+    if args.shutdown:
+        check_shutdown_command(SHUTDOWN)
+    print(f'{torch.cuda.get_device_name(device)}: checking CUDA Mamba and gradients.')
+    with torch.cuda.device(device):
+        preflight(device, args.batch)
+    gc.collect()
+    torch.cuda.empty_cache()
+    if args.smoke_only:
+        return
+    out = args.out
+    print('Checking data and split. Initial hashing of the archive can take a minute.')
+    settings = dict(commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
+                    text=True).strip(), dataset='NTU60 X-Sub development/validation',
+                    data_sha256=digest(args.data, show_progress=True), batch=args.batch,
+                    train_seed=TRAIN_SEED, noise_seed=SEED, lr=list(LR), epochs=len(LR),
+                    optimizer='AdamW', weight_decay=.01, frames=64, conditions=CONDITIONS,
+                    precision='BF16 training, FP32 validation', variants={k:list(v) for k,v in VARIANTS.items()})
+    if (out/'settings.json').exists():
+        if json.loads((out/'settings.json').read_text()) != settings:
+            raise RuntimeError('Different experiment exists. Use a fresh --out.')
+    elif any(out.iterdir()):
+        raise RuntimeError('Unexpected output files. Use a fresh --out.')
+    write_json(out/'settings.json', settings)
+    train, val = split_data(args.data)
+    print(f'Clean development {len(train)}, validation {len(val)}.')
+    models = {arm: fit(arm, train, settings, out, device) for arm in ARMS}
+    del train
+    evaluate(models, val, out, device, args.batch)
+    hashes = verify(out, val, settings)
+    write_json(out/'verified.json', dict(sha256=hashes, validation_samples=len(val)))
+    print(f'Both runs verified: {out}')
+    if args.shutdown:
+        print('Results saved. Requesting AutoDL shutdown.', flush=True)
+        os.sync()
+        request_shutdown(SHUTDOWN)
+
+
+def main():
+    import fcntl
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data', type=Path, default=ROOT/'data/ntu/NTU60_CS.npz')
+    parser.add_argument('--out', type=Path, default=OUT)
+    parser.add_argument('--device', type=int, default=0)
+    parser.add_argument('--batch', type=int, choices=(16, 32), default=32)
+    flags = parser.add_mutually_exclusive_group()
+    flags.add_argument('--shutdown', action='store_true')
+    flags.add_argument('--smoke-only', action='store_true')
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    with (args.out.parent/'.joint_asu_pilot.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error('Another joint ASU pilot is running.')
+        if (args.out/'verified.json').exists() and not args.smoke_only:
+            parser.error('Already completed. No training or shutdown requested.')
+        run(args)
+
+
+if __name__ == '__main__':
+    main()
