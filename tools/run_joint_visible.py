@@ -67,7 +67,7 @@ def speed(model, x, mode):
 
 
 @torch.inference_mode()
-def evaluate(model, modes, val, device, batch, *, benchmark=True):
+def evaluate(model, modes, val, device, batch, *, benchmark=True, classes=60):
     records = {mode: [] for mode in modes}
     missing = np.zeros(25, dtype=np.int64)
     people = 0
@@ -88,12 +88,12 @@ def evaluate(model, modes, val, device, batch, *, benchmark=True):
             outputs = []
             for part in PARTS:
                 logits = model(hide(x, part), mode)
-                if logits.shape != (len(x), 60) or not torch.isfinite(logits).all():
+                if logits.shape != (len(x), classes) or not torch.isfinite(logits).all():
                     raise ValueError(f'Invalid logits: {mode}/{part}')
                 outputs.append(logits.argmax(1))
             records[mode].append(torch.stack(outputs, dim=0).cpu().numpy())
         cursor += len(x)
-        if cursor % (batch * 40) == 0 or cursor == len(val):
+        if cursor % (batch * (40 if len(val) < 5000 else 200)) == 0 or cursor == len(val):
             print(f'  {modes}: {cursor}/{len(val)} clips across all six conditions')
     if cursor != len(val) or not people:
         raise ValueError('Invalid validation sample coverage.')

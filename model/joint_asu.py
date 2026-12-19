@@ -121,8 +121,8 @@ class JointBlock(nn.Module):
         self.mamba = Mamba(d_model=cout, d_state=16, d_conv=4, expand=1, use_fast_path=False)
         self.bn = nn.BatchNorm2d(cout)
 
-    def forward(self, x, weight, write_only, trace):
-        x = self.spatial(x)
+    def forward(self, x, weight, write_only, trace, *, source_mask=None):
+        x = self.spatial(x, source_mask=source_mask)
         n, c, t, v = x.shape
         tokens = x.permute(0, 3, 2, 1).reshape(n * v, t, c)
         inputs = prepare_scan(self.mamba, self.norm(tokens))

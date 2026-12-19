@@ -169,7 +169,7 @@ class CTRGC(nn.Module):
             elif isinstance(m, nn.BatchNorm2d):
                 bn_init(m, 1)
 
-    def forward(self, x, A=None, alpha=1, temporal_weight=None):
+    def forward(self, x, A=None, alpha=1, temporal_weight=None, source_mask=None):
         def reduce_time(values):
             if temporal_weight is None:
                 return values.mean(-2)
@@ -177,6 +177,9 @@ class CTRGC(nn.Module):
             return (values.float() * temporal_weight).sum(-2).to(values.dtype)
 
         x1, x2, x3 = reduce_time(self.conv1(x)), reduce_time(self.conv2(x)), self.conv3(x)
+        # Mask the projected value, including its bias, before aggregating over v.
+        if source_mask is not None:
+            x3 = x3 * source_mask[:, None, None, :]
         x1 = self.tanh(x1.unsqueeze(-1) - x2.unsqueeze(-2))
         x1 = self.conv4(x1) * alpha + (A.unsqueeze(0).unsqueeze(0) if A is not None else 0)  # N,C,V,V
         x1 = torch.einsum('ncuv,nctv->nctu', x1, x3)
@@ -238,14 +241,14 @@ class unit_gcn(nn.Module):
                 bn_init(m, 1)
         bn_init(self.bn, 1e-6)
 
-    def forward(self, x, temporal_weight=None):
+    def forward(self, x, temporal_weight=None, source_mask=None):
         y = None
         if self.adaptive:
             A = self.PA
         else:
             A = self.A.cuda(x.get_device())
         for i in range(self.num_subset):
-            z = self.convs[i](x, A[i], self.alpha, temporal_weight)
+            z = self.convs[i](x, A[i], self.alpha, temporal_weight, source_mask)
             y = z + y if y is not None else z
         y = self.bn(y)
         y += self.down(x)

@@ -67,13 +67,13 @@ class Interventions:
         return self.full(x, mode)
 
 
-def report(pred, labels, *, modes=MODES, contrasts=CONTRASTS, shuffles=SHUFFLES):
+def report(pred, labels, *, modes=MODES, contrasts=CONTRASTS, shuffles=SHUFFLES, classes=60):
     parts = list(exp.PARTS)
     hits = {}
     for mode in modes:
         p = pred[mode]
         if (p.shape != (len(parts), len(labels)) or p.dtype.kind not in 'iu'
-                or (p < 0).any() or (p >= 60).any()):
+                or (p < 0).any() or (p >= classes).any()):
             raise ValueError(f'Invalid predictions: {mode}')
         correct = (p == labels).astype(float)
         others = [i for i, part in enumerate(parts) if part not in ('hands', 'clean')]

@@ -38,13 +38,21 @@ class Matched(Backbone):
         super().__init__(num_class)
         self.consistency.requires_grad_(False)
 
-    def encode(self, x):
+    def encode(self, x, *, filter_sources=False):
         n, _, t, v, people = x.shape
         visible = observed(x)
+        # Completely empty people retain the original matched treatment.
+        sources = visible | ~visible.any(1, keepdim=True) if filter_sources else None
         y = self.input_bn(x.permute(0, 4, 3, 1, 2).reshape(n, -1, t))
         y = y.view(n * people, v, 3, t).permute(0, 2, 3, 1).contiguous()
-        y = self.blocks[0](y, None, False, None)
-        return self.blocks[1].spatial(F.avg_pool2d(y, (2, 1))), visible
+        y = self.blocks[0](y, None, False, None, source_mask=sources)
+        return self.blocks[1].spatial(F.avg_pool2d(y, (2, 1)), source_mask=sources), visible
+
+    def masked_logits(self, x, *, filter_sources=False, empty_only=False):
+        y, visible = self.encode(x, filter_sources=filter_sources)
+        if empty_only:
+            visible = visible.any(1, keepdim=True).expand_as(visible)
+        return self.finish(y, visible, x.size(-1), compact=False)[0]
 
     def spatial_scan(self, x, visible, compact):
         return x * visible[:, None, :, None]
