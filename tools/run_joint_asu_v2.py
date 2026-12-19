@@ -37,10 +37,13 @@ VARIANTS = {
 }
 
 
-def source_info(source, data_sha256):
+def source_info(source, data_sha256, *, standard_only=False):
     receipt = json.loads((source/'verified.json').read_text())
     hashes = receipt['sha256']
-    for name in ('settings.json', 'standard.pt', 'full.pt', 'predictions.npz', 'drift_source_ids.npy'):
+    files = ('settings.json', 'standard.pt', 'predictions.npz')
+    if not standard_only:
+        files += ('full.pt', 'drift_source_ids.npy')
+    for name in files:
         if digest(source/name) != hashes[name]:
             raise ValueError(f'Changed v1 artifact: {name}')
     cfg = json.loads((source/'settings.json').read_text())

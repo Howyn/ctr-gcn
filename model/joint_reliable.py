@@ -24,11 +24,13 @@ def reference(u, dt, A, B, C, gain, trace=None):
     return torch.stack(output, dim=-1)
 
 
-def xyz_prior(model, x):
+def xyz_prior(model, x, *, cue='fixed'):
     """Exact fixed XYZ control from V2, including the per-person confidence blend."""
     n, _, t, v, m = x.shape
     p = x.permute(0, 4, 2, 3, 1).contiguous().float()
-    r = model.consistency(p, 'fixed')
+    if cue not in ('fixed', 'bone', 'motion'):
+        raise ValueError(cue)
+    r = model.consistency(p, cue)
     active = (p.abs().sum((-1, -2)) > 0).float()[..., None].expand_as(r)
     r = .75*r + .25*r.mean(-1, keepdim=True)
     r = r.transpose(2, 3).reshape(n*m*v, 1, t)

@@ -80,12 +80,18 @@ def recurrent_terms(mamba, inputs, r, write_only=False):
 
 def joint_scan(mamba, inputs, r, write_only=False, *, direct=None):
     """Choose separate history/write steps while using the stock CUDA kernel."""
-    from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
-
-    u, _, b, c, z = inputs
+    u = inputs.current
     hist, write, A = recurrent_terms(mamba, inputs, r, write_only)
     # Kernel writes hist*B*source. Scale source per channel, never D*u or z.
     source = u if r is None else (u * (write / hist.clamp_min(1e-20))).to(u.dtype)
+    return scan_terms(mamba, inputs, source, hist, A, direct=direct)
+
+
+def scan_terms(mamba, inputs, source, hist, A, *, direct=None):
+    """Run with an explicit positive time step and a separate recurrent input."""
+    from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
+
+    u, _, b, c, z = inputs
     y = selective_scan_fn(source, hist.to(u.dtype), A, b, c, delta_softplus=False)
     skip = u if direct is None else direct
     y = (y.float() + mamba.D.float()[None, :, None] * skip) * F.silu(z.float())
