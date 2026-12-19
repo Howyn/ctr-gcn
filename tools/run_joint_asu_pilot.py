@@ -115,6 +115,10 @@ def preflight(device, batch, model_cls=Model, arms=ARMS):
             for param in model.motion.parameters():
                 if param.grad is None or not param.grad.count_nonzero():
                     raise RuntimeError(f'Inactive Mamba motion conditioning in {arm}.')
+        if arm == 'reliable':
+            for strength in model.strength:
+                if strength.grad is None or not strength.grad.count_nonzero():
+                    raise RuntimeError('Inactive state-update gate.')
     print(f'Native Mamba equivalence and BF16 backward passed, batch {batch}.')
 
 
