@@ -1,0 +1,88 @@
+"""Middle-stage spatial Mamba over the observed NTU joints, then temporal Mamba."""
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from graph.ntu_rgb_d import inward
+from model.joint_asu import Model as Backbone, joint_scan
+from model.mamba_frame_state import prepare_scan
+
+
+def tree_order():
+    adjacency = [[] for _ in range(25)]
+    for u, v in inward:
+        adjacency[u].append(v)
+        adjacency[v].append(u)
+    order = []
+
+    def visit(node):
+        order.append(node)
+        for other in sorted(adjacency[node]):
+            if other not in order:
+                visit(other)
+
+    visit(20)  # joint 21, spine shoulder
+    if len(order) != 25 or len(inward) != 24:
+        raise ValueError('Expected the connected NTU tree.')
+    return torch.tensor(order, dtype=torch.long)
+
+
+def observed(x):
+    """B,C,T,V,M -> (B*M),V. No access to synthetic occlusion labels."""
+    return x.ne(0).any(dim=(1, 2)).transpose(1, 2).reshape(-1, x.size(3))
+
+
+class Model(Backbone):
+    def __init__(self, num_class=60):
+        from mamba_ssm import Mamba
+        super().__init__(num_class)
+        self.consistency.requires_grad_(False)
+        self.register_buffer('order', tree_order())
+        self.spatial_norm = nn.LayerNorm(96)
+        self.spatial_mamba = Mamba(d_model=96, d_state=16, d_conv=4, expand=1,
+                                   use_fast_path=False)
+
+    def indices(self, visible, compact):
+        order = self.order.expand(len(visible), -1)
+        if not compact:
+            return order, order.flip(1)
+        # In BOTH directions put missing joints last. Causal conv and recurrence
+        # cannot propagate trailing padding back into the visible prefix.
+        def pack(sequence):
+            rank = torch.arange(sequence.size(1), device=sequence.device)
+            key = rank + sequence.size(1) * (~visible.gather(1, sequence)).long()
+            return sequence.gather(1, key.argsort(1))
+        return pack(order), pack(order.flip(1))
+
+    def spatial_scan(self, x, visible, compact):
+        # x: people x time x joints x channels. State resets every frame/person.
+        mask = visible[:, None, :, None]
+        h = self.spatial_norm(x) * mask
+        indices = [idx[:, None, :, None].expand_as(h)
+                   for idx in self.indices(visible, compact)]
+        seq = torch.cat([h.gather(2, idx) for idx in indices], dim=0)
+        m = self.spatial_mamba
+        result = joint_scan(m, prepare_scan(m, seq.flatten(0, 1)), None).view_as(seq)
+        fwd, rev = (torch.zeros_like(y).scatter(2, idx, y)
+                    for idx, y in zip(indices, result.chunk(2, dim=0)))
+        return (x + .5 * (fwd + rev)) * mask
+
+    def forward(self, x, mode='visible'):
+        if mode not in ('fixed', 'visible'):
+            raise ValueError(mode)
+        n, _, t, v, people = x.shape
+        visible = observed(x)
+        y = self.input_bn(x.permute(0, 4, 3, 1, 2).reshape(n, -1, t))
+        y = y.view(n * people, v, 3, t).permute(0, 2, 3, 1).contiguous()
+        y = self.blocks[0](y, None, False, None)
+        middle = self.blocks[1]
+        y = middle.spatial(F.avg_pool2d(y, (2, 1)))
+        b, c, steps, v = y.shape
+        y = self.spatial_scan(y.permute(0, 2, 3, 1), visible, mode == 'visible')
+        tokens = y.transpose(1, 2).reshape(b * v, steps, c)
+        m = middle.mamba
+        temporal = joint_scan(m, prepare_scan(m, middle.norm(tokens)), None)
+        y = (tokens + temporal).view(b, v, steps, c).permute(0, 3, 2, 1).contiguous()
+        y = F.silu(middle.bn(y)) * visible[:, None, None, :]
+        y = self.blocks[2](F.avg_pool2d(y, (2, 1)), None, False, None)
+        return self.fc(y.mean((2, 3)).reshape(n, people, -1).mean(1))
