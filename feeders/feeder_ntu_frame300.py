@@ -141,11 +141,12 @@ def interpolated_features(raw, start, count, *, include_distances=False):
     return data, observed, None if distances is None else distances.T
 
 
-def visible_evidence_features(raw, start, count):
+def visible_evidence_features(raw, start, count, *, original_window=False):
     """Return the ordinary interpolated input and the side branch's original observations."""
     distances = np.zeros((ALIGNED_FRAMES, raw.shape[3]), dtype=np.float32)
     data, missing, observed, source = _frame_features(
-        raw, start, count, mask_all_copies=True, interpolate=True, distances=distances, return_source=True)
+        raw, start, count, mask_all_copies=True, interpolate=True, distances=distances,
+        return_source=True, original_window=original_window)
     repaired = distances.T > 0
     length = int(source.max()) + 1
     # Keep a single copy of every real time instant. No motion may cross the repeat boundary.
