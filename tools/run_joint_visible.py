@@ -67,7 +67,7 @@ def speed(model, x, mode):
 
 
 @torch.inference_mode()
-def evaluate(model, modes, val, device, batch):
+def evaluate(model, modes, val, device, batch, *, benchmark=True):
     records = {mode: [] for mode in modes}
     missing = np.zeros(25, dtype=np.int64)
     people = 0
@@ -78,7 +78,7 @@ def evaluate(model, modes, val, device, batch):
                 and np.array_equal(val.label[ids.numpy()], labels.numpy())):
             raise RuntimeError('Validation order changed.')
         x = x.to(device)
-        if not cursor:
+        if benchmark and not cursor:
             bench = [speed(model, x, mode) for mode in modes]
         seen = observed(x)
         active = seen.any(dim=1, keepdim=True)
