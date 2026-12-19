@@ -126,15 +126,15 @@ def report(predictions, labels):
     return summary, paired, checks
 
 
-def verify_training(model, settings, out):
-    saved = torch.load(out/'visible.pt', map_location='cpu', weights_only=True)
-    if (saved['arm'] != 'visible' or saved['epoch'] != len(pilot.LR)
+def verify_training(model, settings, out, arm='visible'):
+    saved = torch.load(out/f'{arm}.pt', map_location='cpu', weights_only=True)
+    if (saved['arm'] != arm or saved['epoch'] != len(pilot.LR)
             or saved['settings'] != settings):
         raise ValueError('Training receipt mismatch.')
     for key, val in model.state_dict().items():
         if not torch.equal(val.cpu(), saved['model'][key]):
             raise ValueError(f'Checkpoint mismatch: {key}')
-    with (out/'visible_epochs.csv').open(newline='') as f:
+    with (out/f'{arm}_epochs.csv').open(newline='') as f:
         rows = list(csv.DictReader(f))
     if ([int(row['epoch']) for row in rows] != list(range(1, len(pilot.LR)+1))
             or [float(row['lr']) for row in rows] != list(pilot.LR)):

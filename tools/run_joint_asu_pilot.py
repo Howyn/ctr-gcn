@@ -122,7 +122,7 @@ def preflight(device, batch, model_cls=Model, arms=ARMS):
     print(f'Native Mamba equivalence and BF16 backward passed, batch {batch}.')
 
 
-def fit(arm, ds, settings, out, device, model_cls=Model, *, resumable=False):
+def fit(arm, ds, settings, out, device, model_cls=Model, *, resumable=False, objective=None):
     path = out / f'{arm}.pt'
     rates = settings['lr'] if resumable else LR
     reset()
@@ -172,8 +172,11 @@ def fit(arm, ds, settings, out, device, model_cls=Model, *, resumable=False):
             y = y.to(device, dtype=torch.long, non_blocking=True)
             opt.zero_grad(set_to_none=True)
             with torch.autocast('cuda', dtype=torch.bfloat16):
-                logits = model(x, arm)
-                loss = F.cross_entropy(logits, y)
+                if objective is None:
+                    logits = model(x, arm)
+                    loss = F.cross_entropy(logits, y)
+                else:
+                    logits, loss = objective(model, x, y)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f'{arm} nonfinite loss')
             loss.backward()
@@ -189,6 +192,8 @@ def fit(arm, ds, settings, out, device, model_cls=Model, *, resumable=False):
         seconds = time.monotonic() - start
         history.append(dict(epoch=epoch, lr=lr, train_top1=100*hits/(step*batch),
                             loss=loss_sum/step, seconds=seconds))
+        if objective is not None:
+            history[-1].update(objective.epoch_metrics())
         write_csv(out / f'{arm}_epochs.csv', history)
         if resumable:
             tmp = restart.with_suffix('.tmp')

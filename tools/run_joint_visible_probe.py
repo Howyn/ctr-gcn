@@ -67,10 +67,10 @@ class Interventions:
         return self.full(x, mode)
 
 
-def report(pred, labels):
+def report(pred, labels, *, modes=MODES, contrasts=CONTRASTS, shuffles=SHUFFLES):
     parts = list(exp.PARTS)
     hits = {}
-    for mode in MODES:
+    for mode in modes:
         p = pred[mode]
         if (p.shape != (len(parts), len(labels)) or p.dtype.kind not in 'iu'
                 or (p < 0).any() or (p >= 60).any()):
@@ -79,18 +79,19 @@ def report(pred, labels):
         others = [i for i, part in enumerate(parts) if part not in ('hands', 'clean')]
         hits[mode] = np.vstack([correct, correct[1:].mean(0), correct[others].mean(0)])
     # Average accuracies per clip, not logits. Orders are not extra samples.
-    hits['random_mean'] = np.mean([hits[key] for key in SHUFFLES], axis=0)
+    if shuffles:
+        hits['random_mean'] = np.mean([hits[key] for key in shuffles], axis=0)
     conditions = parts + ['part_mean', 'without_hands_mean']
     summary = [dict(condition=name, **{k: round(float(v[j].mean()*100), 5)
                                        for k, v in hits.items()})
                for j, name in enumerate(conditions)]
-    differences = np.stack([hits[a] - hits[b] for a, b in CONTRASTS])
+    differences = np.stack([hits[a] - hits[b] for a, b in contrasts])
     # Distinguish loss of ordinary recognition from additional sensitivity to occlusion.
     adjusted = differences[:, -2:, :] - differences[:, :1, :]
     intervals = study.bootstrap(np.concatenate([differences, adjusted], axis=1))
     names = conditions + ['part_mean_minus_clean', 'without_hands_mean_minus_clean']
     paired = []
-    for (a, b), estimates in zip(CONTRASTS, intervals):
+    for (a, b), estimates in zip(contrasts, intervals):
         for name, (mean, lo, hi) in zip(names, estimates.round(5).tolist()):
             paired.append(dict(condition=name, contrast=f'{a}_vs_{b}',
                                delta_pp=mean, lower95_pp=lo, upper95_pp=hi))

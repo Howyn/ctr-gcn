@@ -32,11 +32,46 @@ def observed(x):
     return x.ne(0).any(dim=(1, 2)).transpose(1, 2).reshape(-1, x.size(3))
 
 
-class Model(Backbone):
+class Matched(Backbone):
+    """Mask the same two locations with no extra spatial branch."""
+    def __init__(self, num_class=60):
+        super().__init__(num_class)
+        self.consistency.requires_grad_(False)
+
+    def encode(self, x):
+        n, _, t, v, people = x.shape
+        visible = observed(x)
+        y = self.input_bn(x.permute(0, 4, 3, 1, 2).reshape(n, -1, t))
+        y = y.view(n * people, v, 3, t).permute(0, 2, 3, 1).contiguous()
+        y = self.blocks[0](y, None, False, None)
+        return self.blocks[1].spatial(F.avg_pool2d(y, (2, 1))), visible
+
+    def spatial_scan(self, x, visible, compact):
+        return x * visible[:, None, :, None]
+
+    def finish(self, y, visible, people, compact=False):
+        middle = self.blocks[1]
+        b, c, steps, v = y.shape
+        y = self.spatial_scan(y.permute(0, 2, 3, 1), visible, compact)
+        tokens = y.transpose(1, 2).reshape(b * v, steps, c)
+        m = middle.mamba
+        temporal = joint_scan(m, prepare_scan(m, middle.norm(tokens)), None)
+        y = (tokens + temporal).view(b, v, steps, c).permute(0, 3, 2, 1).contiguous()
+        y = F.silu(middle.bn(y)) * visible[:, None, None, :]
+        y = self.blocks[2](F.avg_pool2d(y, (2, 1)), None, False, None)
+        logits = self.fc(y.mean((2, 3)).reshape(b // people, people, -1).mean(1))
+        return logits, y
+
+    def forward(self, x, mode='matched'):
+        if mode != 'matched':
+            raise ValueError(mode)
+        return self.finish(*self.encode(x), x.size(-1))[0]
+
+
+class Model(Matched):
     def __init__(self, num_class=60):
         from mamba_ssm import Mamba
         super().__init__(num_class)
-        self.consistency.requires_grad_(False)
         self.register_buffer('order', tree_order())
         self.spatial_norm = nn.LayerNorm(96)
         self.spatial_mamba = Mamba(d_model=96, d_state=16, d_conv=4, expand=1,
@@ -70,19 +105,4 @@ class Model(Backbone):
     def forward(self, x, mode='visible'):
         if mode not in ('fixed', 'visible'):
             raise ValueError(mode)
-        n, _, t, v, people = x.shape
-        visible = observed(x)
-        y = self.input_bn(x.permute(0, 4, 3, 1, 2).reshape(n, -1, t))
-        y = y.view(n * people, v, 3, t).permute(0, 2, 3, 1).contiguous()
-        y = self.blocks[0](y, None, False, None)
-        middle = self.blocks[1]
-        y = middle.spatial(F.avg_pool2d(y, (2, 1)))
-        b, c, steps, v = y.shape
-        y = self.spatial_scan(y.permute(0, 2, 3, 1), visible, mode == 'visible')
-        tokens = y.transpose(1, 2).reshape(b * v, steps, c)
-        m = middle.mamba
-        temporal = joint_scan(m, prepare_scan(m, middle.norm(tokens)), None)
-        y = (tokens + temporal).view(b, v, steps, c).permute(0, 3, 2, 1).contiguous()
-        y = F.silu(middle.bn(y)) * visible[:, None, None, :]
-        y = self.blocks[2](F.avg_pool2d(y, (2, 1)), None, False, None)
-        return self.fc(y.mean((2, 3)).reshape(n, people, -1).mean(1))
+        return self.finish(*self.encode(x), x.size(-1), compact=mode == 'visible')[0]
