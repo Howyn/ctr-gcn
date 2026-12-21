@@ -195,10 +195,18 @@ def load_source(job):
     return config, (model, repair, old), device, suite
 
 
-def run(job, replicate, *, upgrade=False):
+def upgrade_folder(job, continuation_seed):
+    name = 'multiscale_v2' if continuation_seed == 1 else f'multiscale_v2_train{continuation_seed}'
+    return job.out / name
+
+
+def run(job, replicate, *, upgrade=False, continuation_seed=1):
     v1 = job.out / 'multiscale_v1'
-    out = job.out / ('multiscale_v2' if upgrade else 'multiscale_v1')
+    out = upgrade_folder(job, continuation_seed) if upgrade else v1
     config, frozen, device, suite = load_source(job)
+    base_seed = config['seed']
+    if upgrade:
+        config = dict(config, seed=continuation_seed)
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     settings = dict(git_commit=revision, suite_sha256=digest(job.out / 'suite.json'), split=job.split_name,
                     epochs=EPOCHS, lr=LR, kd_weight=KD_WEIGHT, temperature=TEMPERATURE, seed=config['seed'])
@@ -218,6 +226,11 @@ def run(job, replicate, *, upgrade=False):
                         extra_kd_weight=0.25, mask_probabilities=[.12, .12, .20, .28, .28])
     if replicate and not (out / 'completed.json').exists():
         raise RuntimeError('Run the main experiment before replication.')
+    receipt_path = out / 'completed.json'
+    if receipt_path.is_file():
+        saved = json.loads(receipt_path.read_text(encoding='utf-8'))
+        # Record when the weights were trained even when evaluating from a newer commit.
+        settings['git_commit'] = saved['settings']['git_commit']
     module, receipt = fitted_branch(out, module, settings,
                                     lambda: fit(frozen, module, config, device, job.split_sizes['train'],
                                                 **({'prior': prior} if upgrade else {})))
@@ -282,7 +295,8 @@ def run(job, replicate, *, upgrade=False):
             for name, key in variants:
                 scores = {f"frames_{r['frames']}": r[key] for r in rows}
                 avg = mean(r[key] for r in rows if r['frames'])
-                summary.append(dict(model=name, train_seed=config['seed'], **scores, occluded_mean=avg))
+                seed_used = continuation_seed if name == UPGRADE else base_seed
+                summary.append(dict(model=name, train_seed=seed_used, **scores, occluded_mean=avg))
                 print(f'{name}: occluded mean {avg:.3f}%', flush=True)
             write_csv(report / 'summary.csv', summary)
             json_write(report / 'metadata.json', dict(training=receipt, mask_seed=seed,
@@ -295,10 +309,14 @@ def main():
     parser.add_argument('--ntu60', action='store_true', help='Use NTU60 X-Sub instead of NTU120 X-Set.')
     parser.add_argument('--replicate', action='store_true', help='Evaluate existing weights on masks 2027 and 2028.')
     parser.add_argument('--upgrade', action='store_true', help='Continue the saved multiscale branch for two epochs.')
+    parser.add_argument('--continuation-seed', type=int, default=1,
+                        help='Train-seed for the two-epoch continuation, with the same v1 initialization.')
     parser.add_argument('--device', type=int, default=0)
     args = parser.parse_args()
     if not sys.platform.startswith('linux') or args.device < 0:
         parser.error('Use Linux CUDA with a nonnegative device index.')
+    if args.continuation_seed <= 0 or (args.continuation_seed != 1 and not args.upgrade):
+        parser.error('A positive continuation seed other than 1 requires --upgrade.')
     import fcntl
     job = next(j for j in experiments(args.device) if j.ntu120_xset != args.ntu60)
     with (job.out / 'multiscale_v1.lock').open('a') as lock:
@@ -306,7 +324,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error('This experiment is already running.')
-        run(job, args.replicate, upgrade=args.upgrade)
+        run(job, args.replicate, upgrade=args.upgrade, continuation_seed=args.continuation_seed)
 
 
 if __name__ == '__main__':

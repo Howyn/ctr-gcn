@@ -143,6 +143,10 @@ class MultiscaleTests(unittest.TestCase):
             self.assertEqual(len(ms.read_csv(v2 / 'seed2026/summary.csv')), 4)
             with patch.object(ms, 'fit', side_effect=AssertionError('unnecessary retraining')):
                 ms.run(job, False, upgrade=True)
+            ms.run(job, False, upgrade=True, continuation_seed=2)
+            seed2 = root / 'multiscale_v2_train2/seed2026'
+            self.assertEqual([r['train_seed'] for r in ms.read_csv(seed2 / 'summary.csv')], ['1', '1', '1', '2'])
+            self.assertEqual(ms.digest(v1 / 'weights.pt'), v1_hash)
             checkpoint.write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'Changed input'):
                 ms.run(job, False)
