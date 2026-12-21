@@ -130,6 +130,19 @@ class MultiscaleTests(unittest.TestCase):
                 if seed == 2026:
                     self.assertEqual(rows[0]['old_top1'], rows[0]['new_top1'])
                 self.assertEqual(len(ms.read_csv(out / 'summary.csv')), 3)
+            v1 = root / 'multiscale_v1'
+            v1_hash = ms.digest(v1 / 'weights.pt')
+            ms.run(job, False, upgrade=True)
+            v2 = root / 'multiscale_v2'
+            self.assertEqual(ms.digest(v1 / 'weights.pt'), v1_hash)
+            self.assertNotEqual(ms.digest(v2 / 'weights.pt'), v1_hash)
+            old_rows = ms.read_csv(v1 / 'seed2026/comparison.csv')
+            new_rows = ms.read_csv(v2 / 'seed2026/comparison.csv')
+            self.assertEqual([r['new_top1'] for r in old_rows], [r['prior_top1'] for r in new_rows])
+            self.assertEqual(new_rows[0]['vs_v1_pp'], '0.0')
+            self.assertEqual(len(ms.read_csv(v2 / 'seed2026/summary.csv')), 4)
+            with patch.object(ms, 'fit', side_effect=AssertionError('unnecessary retraining')):
+                ms.run(job, False, upgrade=True)
             checkpoint.write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'Changed input'):
                 ms.run(job, False)
