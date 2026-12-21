@@ -88,7 +88,7 @@ def logits(model, modules, data, repaired, observed, gate, modes):
     return torch.stack([result[m] for m in modes], dim=1)
 
 
-def evaluate(model, modules, feeder, ids, config, device):
+def evaluate(model, modules, feeder, ids, config, device, *, modes=MODES):
     labels = np.asarray(feeder.label)[ids]
     rows, predictions = [], []
     for condition, gap in (('clean', None), ('gap_40_to_69', GAP)):
@@ -97,34 +97,34 @@ def evaluate(model, modules, feeder, ids, config, device):
             for start in range(0, len(ids), config['test_batch_size']):
                 selected = ids[start:start + config['test_batch_size']]
                 batch = batch_input([snapshot(feeder.raw_sample(i), t, gap) for i in selected], device)
-                pred = logits(model, modules, *batch, MODES).argmax(-1).cpu().numpy()
+                pred = logits(model, modules, *batch, modes).argmax(-1).cpu().numpy()
                 outputs.append(pred)
             pred = np.concatenate(outputs)
             if (gap is None or t <= gap[0]) and not np.all(pred == pred[:, :1]):
                 raise RuntimeError('Compensation should preserve predictions before any missing frame')
             predictions.append(pred)
-            for j, mode in enumerate(MODES):
+            for j, mode in enumerate(modes):
                 right = pred[:, j] == labels
                 base = pred[:, 0] == labels
                 rows.append(dict(condition=condition, frames_arrived=t, model=mode, samples=len(ids),
                                  top1=100 * right.mean(), vs_li_pp=100 * (right.mean() - base.mean()),
                                  fixes=int((right & ~base).sum()), breaks=int((~right & base).sum())))
             print(f'{condition}, t={t}: ' + ' '.join(
-                f'{m} {r["top1"]:.2f}%' for m, r in zip(MODES, rows[-len(MODES):])), flush=True)
+                f'{m} {r["top1"]:.2f}%' for m, r in zip(modes, rows[-len(modes):])), flush=True)
     return rows, np.stack(predictions)
 
 
-def latency(model, modules, feeder, ids, device):
+def latency(model, modules, feeder, ids, device, *, modes=MODES):
     rows = []
     budget = (TIMES[1] - TIMES[0]) * 1000 / FPS
     for t in (64, 80):
-        rows.extend(time_updates(model, modules, feeder, ids, device, t, budget))
+        rows.extend(time_updates(model, modules, feeder, ids, device, t, budget, modes=modes))
     return rows
 
 
-def time_updates(model, modules, feeder, ids, device, t, budget):
+def time_updates(model, modules, feeder, ids, device, t, budget, *, modes=MODES):
     rows = []
-    for mode in MODES:
+    for mode in modes:
         samples = []
         for step in range(120):
             raw = feeder.raw_sample(ids[step % len(ids)])
