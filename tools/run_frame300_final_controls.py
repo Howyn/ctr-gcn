@@ -154,6 +154,11 @@ def rollback(job, out, config, device, model, gfc, source, test):
         hashes[name] = receipt['sha256']
         modules.append(controls.load_weights(module.to(device), weights))
     combined = forward.CombinedVSM(*modules).eval()
+    return evaluate_rollback(out, config, device, model, gfc, source, test, combined, hashes)
+
+
+@torch.inference_mode()
+def evaluate_rollback(out, config, device, model, gfc, source, test, combined, hashes):
     eligible = np.flatnonzero(controls.lengths(test) >= probe.TIMES[-1])
     if not len(eligible):
         raise ValueError('No eligible stream clips')
