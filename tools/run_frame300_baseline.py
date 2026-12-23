@@ -128,7 +128,7 @@ def smoke(config):
     parallel = config['model'] == 'model.ctrgcn_mamba_parallel.Model'
     if parallel:
         checked_parameter = 'temporal_branch.project.weight'
-    elif config['model'] == 'model.ctrgcn.Model':
+    elif config['model'] in ('model.ctrgcn.Model', 'model.agcn_joint.Model'):
         checked_parameter = 'fc.weight'
     elif config['model'] == 'model.st_gcn_joint.Model':
         checked_parameter = 'classifier.weight'
