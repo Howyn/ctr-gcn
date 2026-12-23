@@ -18,7 +18,8 @@ from tools.autodl_shutdown import check_shutdown_command, digest, request_shutdo
 
 SHUTDOWN = Path('/usr/bin/shutdown')
 SPLITS = {'ntu60': 'ntu60/xsub', 'ntu120': 'ntu120/xset'}
-FOLDERS = {'mvsa': 'frame300_mvsa_budget', 'stgcn': 'frame300_stgcn30', 'agcn_j': 'frame300_agcn_j30'}
+FOLDERS = {'mvsa': 'frame300_parallel30/frame300_mvsa_budget',
+           'stgcn': 'frame300_stgcn30', 'agcn_j': 'frame300_agcn_j30'}
 FIELDS = [f'frames_{n}' for n in range(0, 51, 10)]
 
 
@@ -45,14 +46,14 @@ def verify(folder, model):
     return rows
 
 
-def run(device, shutdown, *, compact=False):
+def run(device, shutdown, *, compact=False, finish_only=False):
     if shutdown:
         check_shutdown_command(SHUTDOWN)
     started = time.monotonic()
     failures, results = [], []
     jobs = [(model, ds) for model in FOLDERS for ds in SPLITS
             if not compact or model == 'mvsa' or ds == 'ntu60']
-    for index, (model, ds) in enumerate(jobs, 1):
+    for index, (model, ds) in enumerate([] if finish_only else jobs, 1):
         folder = ROOT / 'work_dir' / SPLITS[ds] / FOLDERS[model]
         script = 'run_frame300_mvsa_budget.py' if model == 'mvsa' else 'run_frame300_stgcn.py'
         cmd = [sys.executable, '-u', str(ROOT / 'tools' / script), '--dataset', ds, '--device', str(device)]
@@ -74,6 +75,7 @@ def run(device, shutdown, *, compact=False):
     for model, ds in jobs:
         folder = ROOT / 'work_dir' / SPLITS[ds] / FOLDERS[model]
         results.extend(dict(split=SPLITS[ds], **r) for r in verify(folder, model))
+        log(f'Checked {folder}')
     filename = 'frame300_overnight_compact.csv' if compact else 'frame300_overnight.csv'
     path = ROOT / 'work_dir' / filename
     with path.with_suffix('.tmp').open('w', encoding='utf-8', newline='') as stream:
@@ -82,7 +84,9 @@ def run(device, shutdown, *, compact=False):
         writer.writeheader()
         writer.writerows(results)
     path.with_suffix('.tmp').replace(path)
-    log(f'ALL VERIFIED in {(time.monotonic()-started)/3600:.2f} hours. Saved {path}')
+    log(f'ALL VERIFIED. Saved {path}')
+    if not finish_only:
+        log(f'Queue elapsed: {(time.monotonic()-started)/3600:.2f} hours')
     if shutdown:
         log('Requesting AutoDL shutdown.')
         os.sync()
@@ -95,12 +99,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--shutdown', action='store_true')
+    parser.add_argument('--finish-only', action='store_true',
+                        help='Wait for the running queue, then verify and merge saved outputs without training')
     parser.add_argument('--compact', action='store_true',
                         help='Run MVSA on both datasets and ST-GCN/AGCN-J on NTU60 only')
     args = parser.parse_args()
     with (ROOT / 'work_dir' / 'frame300_overnight.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(args.device, args.shutdown, compact=args.compact)
+        if args.finish_only:
+            log('Waiting for the overnight queue lock. No training will be launched.')
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run(args.device, args.shutdown, compact=args.compact, finish_only=args.finish_only)
 
 
 if __name__ == '__main__':

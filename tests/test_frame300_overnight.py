@@ -32,7 +32,10 @@ class Overnight(unittest.TestCase):
                     calls.append((model, dataset))
                     if failure == 'process' and len(calls) == 2:
                         raise queue.subprocess.CalledProcessError(1, cmd)
-                    folder = Path(tmp) / 'work_dir' / queue.SPLITS[dataset] / queue.FOLDERS[model]
+                    # Mirror the producers, independently of the queue's path lookup.
+                    destinations = {'mvsa': 'frame300_parallel30/frame300_mvsa_budget',
+                                    'stgcn': 'frame300_stgcn30', 'agcn_j': 'frame300_agcn_j30'}
+                    folder = Path(tmp) / 'work_dir' / queue.SPLITS[dataset] / destinations[model]
                     folder.mkdir(parents=True)
                     names = ['single', 'mvsa', 'mrc'] if model == 'mvsa' else [model+'_interp', model+'_zero']
                     detail = folder / ('comparison.csv' if model == 'mvsa' else 'per_mask.csv')
@@ -55,8 +58,15 @@ class Overnight(unittest.TestCase):
                     name = 'frame300_overnight_compact.csv' if compact else 'frame300_overnight.csv'
                     table = Path(tmp) / 'work_dir' / name
                     self.assertEqual(len(table.read_text().splitlines()), 11 if compact else 15)
+                    stop.reset_mock()
+                    table.unlink()
+                    queue.run(0, True, compact=compact, finish_only=True)
+                    stop.assert_called_once_with(queue.SHUTDOWN)
+                    self.assertTrue(table.exists())
                 else:
                     with self.assertRaises(RuntimeError):
                         queue.run(0, True, compact=compact)
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        queue.run(0, True, compact=compact, finish_only=True)
                     stop.assert_not_called()
                 self.assertEqual(calls, expected)
