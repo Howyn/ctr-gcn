@@ -44,6 +44,43 @@ class Frozen(nn.Module):
 
 
 class MultiscaleTests(unittest.TestCase):
+    def test_single_scale_budget_and_resume(self):
+        from tools import run_frame300_mvsa_budget as budget
+        for classes in (60, 120):
+            single = budget.SingleScaleEvidence(classes)
+            multi = ms.MultiscaleEvidence(classes)
+            self.assertEqual(budget.size(single) - budget.size(multi), 174)
+            self.assertEqual(single.classifier.weight.shape, multi.classifier.weight.shape)
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.callback(torch.set_num_threads, torch.get_num_threads())
+            torch.set_num_threads(1)
+            job = list(ms.experiments(0))[1]
+            job.out = Path(tmp)
+            job.split_sizes = dict(train=12, test=12)
+            config = ms.backbone_config(job, 'parallel_mamba')
+            config.update(amp=False, num_worker=0)
+            frozen = (Frozen(), nn.Identity(), ms.VisibleEvidence(25, 120))
+            for module in (*frozen, multi):
+                module.eval().requires_grad_(False)
+            receipt = dict(sha256='ref', settings=dict(base_vsm_sha256='base', source={}))
+            refs = {key: {f'frames_{n}': 100/3 for n in ms.FRAME_COUNTS}
+                    for key in ('forward_gfc', 'forward_gfc_base_vsm', 'forward_gfc_final_vsm')}
+            stack.enter_context(patch.object(budget, 'archived', return_value=(
+                config, torch.device('cpu'), frozen, multi, receipt, refs)))
+            stack.enter_context(patch.object(ms, 'configured_feeder', side_effect=lambda c, s: Clips(s)))
+            stack.enter_context(patch.object(ms, 'repair_logits', side_effect=lambda m, r, x, gap: m(x)))
+            windows = {n: ms.window_starts(12, n, 2026) for n in ms.FRAME_COUNTS}
+            stack.enter_context(patch.object(budget.fw, 'checked_test', return_value=(Clips('test'), windows)))
+            budget.compare(job)
+            with patch.object(ms, 'fit', side_effect=AssertionError('unexpected retraining')):
+                budget.compare(job)
+            out = job.out / budget.NAME
+            rows = ms.read_csv(out / 'summary.csv')
+            self.assertEqual([r['model'] for r in rows], ['mrc', 'single', 'mvsa'])
+            self.assertEqual(len(ms.read_csv(out / 'comparison.csv')), 6)
+            self.assertEqual(len({r['frames_0'] for r in rows}), 1)
+
     def test_visible_only_and_empty(self):
         torch.manual_seed(5)
         module = ms.MultiscaleEvidence(60, width=4)

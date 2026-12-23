@@ -10,7 +10,7 @@ from graph.ntu_rgb_d import inward, num_node
 class MultiscaleEvidence(nn.Module):
     kernels = (3, 5, 9)
 
-    def __init__(self, classes, width=64):
+    def __init__(self, classes, width=64, *, mix_channels=None):
         super().__init__()
         parents = torch.arange(num_node)
         for joint, parent in inward:
@@ -18,8 +18,9 @@ class MultiscaleEvidence(nn.Module):
         self.register_buffer('parents', parents)
         self.filters = nn.ModuleList(nn.Conv1d(9 * num_node, width, k, padding=k // 2, bias=False)
                                      for k in self.kernels)
-        channels = width * len(self.kernels)
-        self.mix = nn.Sequential(nn.Linear(channels, channels, bias=False),
+        inputs = width * len(self.kernels)
+        channels = inputs if mix_channels is None else mix_channels
+        self.mix = nn.Sequential(nn.Linear(inputs, channels, bias=False),
                                  nn.LayerNorm(channels), nn.GELU())
         self.classifier = nn.Linear(2 * channels, classes, bias=False)
         nn.init.zeros_(self.classifier.weight)
@@ -44,3 +45,12 @@ class MultiscaleEvidence(nn.Module):
         peak = tokens.masked_fill(~keep, -torch.inf).amax(1)
         peak = torch.where(keep.any(1), peak, 0.)
         return self.classifier(torch.cat((average, peak), dim=1))
+
+
+class SingleScaleEvidence(MultiscaleEvidence):
+    """Matched residual control. Keep the same 192-D readout and pooling."""
+    kernels = (5,)
+
+    def __init__(self, classes):
+        # Nearest integer to (225*64*(3+5+9) + 192**2) / (225*5 + 192).
+        super().__init__(classes, width=214, mix_channels=192)
