@@ -24,7 +24,8 @@ def run_backward_check(model, optimizer, scaler, data, labels, amp,
         with torch.autocast(device_type=data.device.type, dtype=torch.float16, enabled=amp):
             logits = model(data)
             loss = torch.nn.functional.cross_entropy(logits, labels)
-        if logits.shape != (data.shape[0], model.fc.out_features):
+        classes = model.fc.out_features if hasattr(model, 'fc') else model.classifier.out_channels
+        if logits.shape != (data.shape[0], classes):
             raise RuntimeError('Model forward pass returned an invalid logits shape.')
         if not torch.isfinite(logits).all().item() or not torch.isfinite(loss).item():
             raise RuntimeError('Non-finite forward logits/loss. Loss scaling cannot fix this; '

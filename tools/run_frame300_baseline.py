@@ -130,6 +130,8 @@ def smoke(config):
         checked_parameter = 'temporal_branch.project.weight'
     elif config['model'] == 'model.ctrgcn.Model':
         checked_parameter = 'fc.weight'
+    elif config['model'] == 'model.st_gcn_joint.Model':
+        checked_parameter = 'classifier.weight'
     else:
         checked_parameter = 'temporal_mamba.in_proj.weight'
     run_backward_check(model, optimizer, scaler, data, labels, config['amp'], required_steps=2 if parallel else 1,
