@@ -10,6 +10,14 @@ from tools import run_frame300_overnight as queue
 
 class Overnight(unittest.TestCase):
     def test_queue(self):
+        self.check_queue(False)
+
+    def test_compact(self):
+        self.check_queue(True)
+
+    def check_queue(self, compact):
+        expected = ([('mvsa', 'ntu60'), ('mvsa', 'ntu120'), ('stgcn', 'ntu60'), ('agcn_j', 'ntu60')]
+                    if compact else [(m, ds) for m in queue.FOLDERS for ds in queue.SPLITS])
         for failure in ('none', 'process', 'corrupt'):
             with self.subTest(failure=failure), TemporaryDirectory() as tmp, \
                     patch.object(queue, 'ROOT', Path(tmp)), patch.object(queue, 'log'), \
@@ -42,12 +50,13 @@ class Overnight(unittest.TestCase):
 
                 launch.side_effect = simulate
                 if failure == 'none':
-                    queue.run(0, True)
+                    queue.run(0, True, compact=compact)
                     stop.assert_called_once_with(queue.SHUTDOWN)
-                    table = Path(tmp) / 'work_dir' / 'frame300_overnight.csv'
-                    self.assertEqual(len(table.read_text().splitlines()), 15)
+                    name = 'frame300_overnight_compact.csv' if compact else 'frame300_overnight.csv'
+                    table = Path(tmp) / 'work_dir' / name
+                    self.assertEqual(len(table.read_text().splitlines()), 11 if compact else 15)
                 else:
                     with self.assertRaises(RuntimeError):
-                        queue.run(0, True)
+                        queue.run(0, True, compact=compact)
                     stop.assert_not_called()
-                self.assertEqual(calls, [(m, ds) for m in queue.FOLDERS for ds in queue.SPLITS])
+                self.assertEqual(calls, expected)

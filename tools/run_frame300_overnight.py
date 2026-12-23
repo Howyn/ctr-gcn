@@ -1,4 +1,4 @@
-"""Run six independent jobs sequentially and shut down only after verifying all six."""
+"""Run frame300 jobs sequentially and shut down only after verifying every selected job."""
 
 import argparse
 import csv
@@ -45,12 +45,13 @@ def verify(folder, model):
     return rows
 
 
-def run(device, shutdown):
+def run(device, shutdown, *, compact=False):
     if shutdown:
         check_shutdown_command(SHUTDOWN)
     started = time.monotonic()
     failures, results = [], []
-    jobs = [(model, ds) for model in FOLDERS for ds in SPLITS]
+    jobs = [(model, ds) for model in FOLDERS for ds in SPLITS
+            if not compact or model == 'mvsa' or ds == 'ntu60']
     for index, (model, ds) in enumerate(jobs, 1):
         folder = ROOT / 'work_dir' / SPLITS[ds] / FOLDERS[model]
         script = 'run_frame300_mvsa_budget.py' if model == 'mvsa' else 'run_frame300_stgcn.py'
@@ -73,7 +74,8 @@ def run(device, shutdown):
     for model, ds in jobs:
         folder = ROOT / 'work_dir' / SPLITS[ds] / FOLDERS[model]
         results.extend(dict(split=SPLITS[ds], **r) for r in verify(folder, model))
-    path = ROOT / 'work_dir' / 'frame300_overnight.csv'
+    filename = 'frame300_overnight_compact.csv' if compact else 'frame300_overnight.csv'
+    path = ROOT / 'work_dir' / filename
     with path.with_suffix('.tmp').open('w', encoding='utf-8', newline='') as stream:
         writer = csv.DictWriter(stream, ['split', 'model', 'train_seed', *FIELDS, 'occluded_mean'],
                                 extrasaction='ignore')
@@ -93,10 +95,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--shutdown', action='store_true')
+    parser.add_argument('--compact', action='store_true',
+                        help='Run MVSA on both datasets and ST-GCN/AGCN-J on NTU60 only')
     args = parser.parse_args()
     with (ROOT / 'work_dir' / 'frame300_overnight.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(args.device, args.shutdown)
+        run(args.device, args.shutdown, compact=args.compact)
 
 
 if __name__ == '__main__':
